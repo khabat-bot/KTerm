@@ -16,6 +16,12 @@ private func kterm_run_guarded(
 
 private typealias EntryFunction = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
 
+@_silgen_name("kterm_interrupt_program")
+private func kterm_interrupt_program()
+
+@_silgen_name("kterm_clear_pending_interrupt")
+private func kterm_clear_pending_interrupt()
+
 private let entrySymbolName = "kterm_main"
 
 private let codeSignatureGetTaskAllow: UInt32 = 0x00000004
@@ -313,6 +319,9 @@ final class ConsoleModel {
     }()
     private var session: Session?
     private var pingStop: StopFlag?
+    private var runStarting = false
+    private var lookupGeneration = 0
+    private var lookupActive = false
 
     var promptText: String {
         if pingStop != nil { return "ping>" }
@@ -322,6 +331,14 @@ final class ConsoleModel {
     var placeholderText: String {
         if pingStop != nil { return "type stop to stop ping" }
         return isRunning ? "input for program" : "type a command"
+    }
+
+    var isBusy: Bool {
+        isRunning || pingStop != nil
+    }
+
+    var isProgramRunning: Bool {
+        isRunning && pingStop == nil && session != nil
     }
 
     func start() {
@@ -335,6 +352,10 @@ final class ConsoleModel {
     }
 
     func submit(_ rawLine: String) {
+        if rawLine.contains("\u{3}") {
+            interrupt()
+            return
+        }
         if pingStop != nil {
             handlePingInput(rawLine)
             return
@@ -392,6 +413,100 @@ final class ConsoleModel {
         default:
             emit(shell.runBuiltin(command: command, tokens: rest))
         }
+    }
+
+    // MARK: - Terminal control
+
+    func sendEscape() {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin("\u{1b}")
+    }
+
+    func showSystemLine(_ text: String) {
+        emitLine(text)
+    }
+
+    func interrupt() {
+        if pingStop != nil {
+            emitLine("^C")
+            stopPing()
+            return
+        }
+        if isRunning {
+            if session != nil || runStarting {
+                emitLine("^C")
+                kterm_interrupt_program()
+                return
+            }
+            emitLine("^C")
+            emitLine("[This step cannot stop now. Wait for it to finish.]")
+            return
+        }
+        if lookupActive {
+            lookupGeneration += 1
+            lookupActive = false
+            emitLine("^C")
+            emitLine("[Stopped lookup.]")
+            return
+        }
+        emitLine("^C")
+    }
+
+    func completionCandidates(for prefix: String) -> [String] {
+        let fm = FileManager.default
+        let docs = shell.documentsURL
+        var directory = shell.currentDirectory
+        var namePrefix = prefix
+        var directoryPrefix = ""
+        if let slash = prefix.lastIndex(of: "/") {
+            let dirPart = String(prefix[..<slash])
+            namePrefix = String(prefix[prefix.index(after: slash)...])
+            directoryPrefix = dirPart + "/"
+            if dirPart.isEmpty || dirPart == "~" {
+                directory = docs
+            } else if dirPart.hasPrefix("~/") {
+                let rest = String(dirPart.dropFirst(2))
+                directory = docs.appendingPathComponent(rest).standardizedFileURL
+            } else if dirPart.hasPrefix("/") {
+                let docsPath = docs.path
+                let standard = URL(fileURLWithPath: dirPart).standardizedFileURL.path
+                if standard == docsPath {
+                    directory = docs
+                } else if standard.hasPrefix(docsPath + "/") {
+                    directory = URL(fileURLWithPath: standard)
+                } else if dirPart.hasPrefix(docsPath) {
+                    return []
+                } else {
+                    let relative = String(dirPart.drop(while: { $0 == "/" }))
+                    directory = docs.appendingPathComponent(relative).standardizedFileURL
+                }
+            } else {
+                directory = shell.currentDirectory.appendingPathComponent(dirPart).standardizedFileURL
+            }
+            let docsPath = docs.path
+            guard directory.path == docsPath || directory.path.hasPrefix(docsPath + "/") else { return [] }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else { return [] }
+        }
+        let urls = (try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )) ?? []
+        var results: [String] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            if !namePrefix.hasPrefix(".") && name.hasPrefix(".") {
+                continue
+            }
+            if name.lowercased().hasPrefix(namePrefix.lowercased()) {
+                var isDir: ObjCBool = false
+                fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                let suffix = isDir.boolValue ? "/" : ""
+                results.append(directoryPrefix + name + suffix)
+            }
+        }
+        return results.sorted()
     }
 
     // MARK: - Commands
@@ -695,6 +810,9 @@ final class ConsoleModel {
             return
         }
         let host = words[0]
+        lookupGeneration += 1
+        let generation = lookupGeneration
+        lookupActive = true
         emitLine("[Looking up \(host)...]")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let lookup = resolveHostAddresses(host)
@@ -707,7 +825,11 @@ final class ConsoleModel {
                     output += "Address: \(address)\n"
                 }
             }
-            self?.emit(output)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, generation == self.lookupGeneration else { return }
+                self.lookupActive = false
+                self.emit(output)
+            }
         }
     }
 
@@ -723,6 +845,7 @@ final class ConsoleModel {
             return
         }
 
+        runStarting = true
         isRunning = true
         session = nil
         onRunningChange?(true)
@@ -863,7 +986,9 @@ final class ConsoleModel {
 
         DispatchQueue.main.async {
             self.appendLine("")
-            if crashSignal != 0 {
+            if crashSignal == SIGINT {
+                self.appendLine("[Program stopped by Ctrl-C]")
+            } else if crashSignal != 0 {
                 self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
             } else {
                 self.appendLine("[Program exited with code \(returnCode)]")
@@ -873,6 +998,8 @@ final class ConsoleModel {
     }
 
     private func finishRun() {
+        kterm_clear_pending_interrupt()
+        runStarting = false
         session?.closeStdinIfNeeded()
         session = nil
         isRunning = false
