@@ -34,7 +34,7 @@ No paid developer account is needed. JIT is not needed to run dylibs.
 ## Put a dylib in Documents
 
 1. Build `hello.dylib` (see below), or download `KTerm-sample-dylib` from the Actions run page.
-2. On the iPhone, open KTerm once. KTerm creates its Documents folder at first launch, and the **KTerm** folder then appears in the Files app under **On My iPhone**.
+2. On the iPhone, open KTerm once. At first launch KTerm creates its Documents folder and writes a starter `README.txt` in it. The **KTerm** folder then appears in the Files app under **On My iPhone**.
 3. Open the Files app, go to **On My iPhone > KTerm**, and copy `hello.dylib` there.
 4. In KTerm, type `ls` to see the file.
 
