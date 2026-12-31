@@ -71,7 +71,7 @@ jobs:
           xcrun vtool -show-build "$TCC_DIR/tcc" | grep -E "platform IOS|minos 16.0"
           "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -c sample/tcc/hello.c -o build/tcc-hello.o
           file build/tcc-hello.o
-          "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -shared sample/tcc/hello.c -o build/tcc-hello.dylib
+          "$TCC" -vv -B"$PWD/$TCC_DIR" -nostdinc -shared sample/tcc/hello.c -o build/tcc-hello.dylib || { echo "tcc -shared failed ($?)"; ls -l "$PWD/$TCC_DIR"; exit 1; }
           file build/tcc-hello.dylib | grep "Mach-O 64-bit arm64"
           xcrun vtool -show-build build/tcc-hello.dylib | grep -E "platform IOS|minos 16.0"
           otool -L build/tcc-hello.dylib | grep libSystem

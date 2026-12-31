@@ -1,3 +1,16 @@
+diff --git a/libtcc.c b/libtcc.c
+index f48f203b..35ab9521 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1004,7 +1004,7 @@ LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
+ # endif
+ 
+ #elif defined TCC_TARGET_MACHO
+-# ifdef TCC_IS_NATIVE
++# if defined TCC_IS_NATIVE && !defined TCC_TARGET_IOS
+     tcc_add_macos_sdkpath(s);
+ # endif
+ 
 diff --git a/tccmacho.c b/tccmacho.c
 index 062646e2..09c01e81 100644
 --- a/tccmacho.c
