@@ -42,6 +42,10 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
         model.onRunningChange = { [weak self] running in
             self?.setRunning(running)
         }
+        model.onPromptChange = { [weak self] in
+            guard let self = self else { return }
+            self.promptLabel.text = self.model.promptText
+        }
         model.start()
     }
 
@@ -87,7 +91,7 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
         promptLabel.translatesAutoresizingMaskIntoConstraints = false
         promptLabel.font = promptFont
         promptLabel.textColor = accent
-        promptLabel.text = "$"
+        promptLabel.text = model.promptText
         promptLabel.setContentHuggingPriority(.required, for: .horizontal)
         promptLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         inputBar.addSubview(promptLabel)
@@ -108,6 +112,7 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
         textField.returnKeyType = .send
         textField.enablesReturnKeyAutomatically = false
         textField.delegate = self
+        textField.placeholder = "type a command"
         textField.attributedPlaceholder = NSAttributedString(
             string: "type a command",
             attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.32), .font: inputFont]
@@ -180,7 +185,7 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
     }
 
     private func setRunning(_ running: Bool) {
-        promptLabel.text = running ? ">" : "$"
+        promptLabel.text = model.promptText
         let placeholder = running ? "input for program" : "type a command"
         textField.attributedPlaceholder = NSAttributedString(
             string: placeholder,

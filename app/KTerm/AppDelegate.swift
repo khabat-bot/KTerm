@@ -41,13 +41,29 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     Commands in KTerm:
       help          show the command list
       clear         clear the screen
-      ls            list files in Documents
-      run <name>    load Documents/<name> (adds .dylib if missing) and run it
+      pwd           show the current folder path
+      cd [folder]   go to a folder (use .. for parent; no name goes to Documents)
+      ls [-a] [folder]
+                    list files (folders end with /; -a shows hidden files)
+      cat <file>... print file contents
+      echo <text>   print text; echo text > file writes to a file
+      mkdir [-p] <folder>...
+                    make folders (-p also makes parent folders)
+      touch <file>... create empty files
+      cp [-r] <source> <destination>
+                    copy a file or folder
+      mv <source> <destination>
+                    move or rename a file or folder
+      rm [-r] <path>...
+                    remove files; -r removes folders
+      run <name>    load <current folder>/<name> (adds .dylib if missing) and run it
       cert          show the signing certificate status
       cert import <file.p12> [password]
                     import your Apple ID certificate into KTerm
       cert clear    remove the imported certificate
       :eof          close the program's stdin while a program runs
+
+    Files stay inside Documents. Put quotes around names with spaces.
 
     Run a dylib:
       1. Copy a dylib here, for example hello.dylib.
