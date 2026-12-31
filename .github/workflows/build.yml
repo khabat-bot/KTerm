@@ -36,6 +36,16 @@ jobs:
           restore-keys: |
             kterm-zsign-${{ runner.os }}-
 
+      - name: Cache tinycc for iOS
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-cache/tcc/ios
+            .build-cache/tcc/host
+          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch') }}
+          restore-keys: |
+            kterm-tcc-${{ runner.os }}-
+
       - name: Cache Swift module cache
         uses: actions/cache@v4
         with:
@@ -46,6 +56,26 @@ jobs:
 
       - name: Build app and unsigned IPA
         run: bash scripts/build.sh
+
+      - name: Build tinycc for arm64 iOS
+        run: bash scripts/build_tcc.sh
+
+      - name: Test tinycc compiling hello.c to arm64 iOS Mach-O
+        run: |
+          set -euo pipefail
+          TCC_DIR=".build-cache/tcc/ios"
+          TCC="$TCC_DIR/tcc-ios-target"
+          mkdir -p build
+          file "$TCC_DIR/tcc" "$TCC_DIR/libtcc.a"
+          lipo -info "$TCC_DIR/tcc"
+          xcrun vtool -show-build "$TCC_DIR/tcc" | grep -E "platform IOS|minos 16.0"
+          "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -c sample/tcc/hello.c -o build/tcc-hello.o
+          file build/tcc-hello.o
+          "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -shared sample/tcc/hello.c -o build/tcc-hello.dylib
+          file build/tcc-hello.dylib | grep "Mach-O 64-bit arm64"
+          xcrun vtool -show-build build/tcc-hello.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-hello.dylib | grep libSystem
+          xcrun nm -u build/tcc-hello.dylib | grep _puts
 
       - name: Build sample dylib (ad-hoc or signed with repo secret)
         id: sample
@@ -84,7 +114,7 @@ jobs:
       - name: Verify build outputs
         run: |
           set -euo pipefail
-          bash -n scripts/build.sh scripts/build_zsign.sh sample/build_sample.sh
+          bash -n scripts/build.sh scripts/build_zsign.sh scripts/build_tcc.sh sample/build_sample.sh
           ls -l build/KTerm.ipa build/hello.dylib
           test -f build/KTerm.app/Assets.car
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' build/KTerm.app/Info.plist

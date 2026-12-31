@@ -1,0 +1,46 @@
+diff --git a/tccmacho.c b/tccmacho.c
+index 062646e2..09c01e81 100644
+--- a/tccmacho.c
++++ b/tccmacho.c
+@@ -274,6 +274,11 @@ struct linkedit_data_command {
+ };
+ 
+ #define PLATFORM_MACOS 1
++#ifdef TCC_TARGET_IOS
++#define PLATFORM_IOS 2
++#else
++#define PLATFORM_IOS PLATFORM_MACOS
++#endif
+ 
+ struct build_version_command {
+     uint32_t    cmd;            /* LC_BUILD_VERSION */
+@@ -1764,9 +1769,14 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+     }
+ 
+     dyldbv = add_lc(mo, LC_BUILD_VERSION, sizeof(*dyldbv));
+-    dyldbv->platform = PLATFORM_MACOS;
++    dyldbv->platform = PLATFORM_IOS;
++#ifdef TCC_TARGET_IOS
++    dyldbv->minos = (16 << 16);
++    dyldbv->sdk = (16 << 16);
++#else
+     dyldbv->minos = (10 << 16) + (6 << 8);
+     dyldbv->sdk = (10 << 16) + (6 << 8);
++#endif
+     dyldbv->ntools = 0;
+ 
+     dyldsv = add_lc(mo, LC_SOURCE_VERSION, sizeof(*dyldsv));
+diff --git a/tccrun.c b/tccrun.c
+index b390cf70..b462530d 100644
+--- a/tccrun.c
++++ b/tccrun.c
+@@ -496,6 +496,9 @@ static int protect_pages(void *ptr, unsigned long length, int mode)
+     if (mode == 0 || mode == 3) {
+ #ifdef _WIN32
+         FlushInstructionCache(GetCurrentProcess(), ptr, length);
++#elif defined TCC_TARGET_IOS
++        extern void sys_icache_invalidate(void *start, size_t len);
++        sys_icache_invalidate(ptr, length);
+ #else
+         void __clear_cache(void *beginning, void *end);
+         __clear_cache(ptr, (char *)ptr + length);
