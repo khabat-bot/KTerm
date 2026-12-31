@@ -34,9 +34,9 @@ No paid developer account is needed. JIT is not needed to run dylibs.
 ## Put a dylib in Documents
 
 1. Build `hello.dylib` (see below), or download `KTerm-sample-dylib` from the Actions run page.
-2. On the iPhone, open the Files app, go to **On My iPhone > KTerm**, and copy `hello.dylib` there.
-   (File sharing is enabled. If the KTerm folder is not shown yet, open KTerm once.)
-3. In KTerm, type `ls` to see the file.
+2. On the iPhone, open KTerm once. KTerm creates its Documents folder at first launch, and the **KTerm** folder then appears in the Files app under **On My iPhone**.
+3. Open the Files app, go to **On My iPhone > KTerm**, and copy `hello.dylib` there.
+4. In KTerm, type `ls` to see the file.
 
 ## Signing rule (important)
 
@@ -58,7 +58,7 @@ KTerm needs the `.p12` file and its password for the Apple ID certificate that S
    - Use the `.p12` file you gave SideStore, if you still have it.
    - Or on a Mac, open Keychain Access > My Certificates, find your Apple Development certificate, export it as a `.p12`, and set a password.
    - SideStore keeps its own copy inside its app data. KTerm cannot read it.
-2. Copy the `.p12` into Documents: Files app > **On My iPhone > KTerm**.
+2. Copy the `.p12` into Documents: Files app > **On My iPhone > KTerm**. (The KTerm folder appears in Files after you open KTerm once.)
 3. In KTerm, type:
 
    ```
