@@ -24,6 +24,11 @@ APP="$BUILD_DIR/$APP_NAME.app"
 OBJ="$BUILD_DIR/obj"
 mkdir -p "$APP" "$OBJ" "$CACHE_DIR/module-cache"
 
+echo "==> Building zsign and OpenSSL for iOS"
+bash "$ROOT/scripts/build_zsign.sh"
+ZSIGN_OUT="$CACHE_DIR/zsign/ios"
+ZSIGN_INC="$ZSIGN_OUT/include/zsign"
+
 echo "==> Compiling C crash guard"
 "$CC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -31,6 +36,19 @@ echo "==> Compiling C crash guard"
   -O2 \
   -c "$ROOT/app/KTerm/crash_guard.c" \
   -o "$OBJ/crash_guard.o"
+
+echo "==> Compiling zsign shim"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -std=c++11 \
+  -O2 \
+  -w \
+  -I"$ZSIGN_INC" \
+  -I"$ZSIGN_INC/common" \
+  -I"$ZSIGN_OUT/openssl/include" \
+  -c "$ROOT/app/KTerm/signer_shim.cpp" \
+  -o "$OBJ/signer_shim.o"
 
 echo "==> Compiling Swift app"
 "$SWIFTC" \
@@ -44,10 +62,15 @@ echo "==> Compiling Swift app"
   -o "$APP/$APP_NAME" \
   "$ROOT/app/KTerm/AppDelegate.swift" \
   "$ROOT/app/KTerm/Runner.swift" \
-  "$ROOT/app/KTerm/ConsoleView.swift" \
+  "$ROOT/app/KTerm/ZSigner.swift" \
+  "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \
+  "$OBJ/signer_shim.o" \
+  "$ZSIGN_OUT/libzsign.a" \
+  "$ZSIGN_OUT/openssl/lib/libcrypto.a" \
+  -lc++ \
   -framework UIKit \
-  -framework SwiftUI
+  -framework Security
 
 echo "==> Copying Info.plist"
 cp "$ROOT/app/KTerm/Info.plist" "$APP/Info.plist"

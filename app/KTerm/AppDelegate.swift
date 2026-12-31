@@ -1,5 +1,4 @@
 import UIKit
-import SwiftUI
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -11,7 +10,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     ) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
         window.backgroundColor = .black
-        window.rootViewController = UIHostingController(rootView: ConsoleView())
+        window.rootViewController = TerminalViewController()
         window.makeKeyAndVisible()
         self.window = window
         return true
