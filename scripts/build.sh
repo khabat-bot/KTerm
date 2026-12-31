@@ -75,6 +75,38 @@ echo "==> Compiling Swift app"
 echo "==> Copying Info.plist"
 cp "$ROOT/app/KTerm/Info.plist" "$APP/Info.plist"
 
+echo "==> Building app icon asset catalog"
+CATALOG="$BUILD_DIR/Assets.xcassets"
+rm -rf "$CATALOG"
+cp -R "$ROOT/app/KTerm/Assets.xcassets" "$CATALOG"
+ICON="$CATALOG/AppIcon.appiconset/KTerm.png"
+WIDTH=$(sips -g pixelWidth "$ICON" | awk '/pixelWidth:/ {print $2}')
+HEIGHT=$(sips -g pixelHeight "$ICON" | awk '/pixelHeight:/ {print $2}')
+if [ "$WIDTH" != "$HEIGHT" ]; then
+  SIDE=$WIDTH
+  if [ "$HEIGHT" -gt "$SIDE" ]; then SIDE=$HEIGHT; fi
+  sips --padToHeightWidth "$SIDE" "$SIDE" --padColor 000000 "$ICON" >/dev/null
+fi
+if [ "$WIDTH" != "1024" ] || [ "$HEIGHT" != "1024" ]; then
+  sips -z 1024 1024 "$ICON" >/dev/null
+fi
+ICON_SIZE=$(sips -g pixelWidth -g pixelHeight "$ICON" | awk '/pixel/ {print $2}' | tr '\n' 'x')
+if [ "$ICON_SIZE" != "1024x1024x" ]; then
+  echo "error: app icon is $ICON_SIZE, not 1024x1024" >&2
+  exit 1
+fi
+xcrun actool "$CATALOG" \
+  --compile "$APP" \
+  --platform iphoneos \
+  --minimum-deployment-target "$MIN_IOS" \
+  --app-icon AppIcon \
+  --output-partial-info-plist "$OBJ/assetcatalog_info.plist" \
+  --output-format human-readable-text >/dev/null
+if [ ! -f "$APP/Assets.car" ]; then
+  echo "error: actool did not produce Assets.car" >&2
+  exit 1
+fi
+
 echo "==> Ad-hoc signing the app bundle (no Apple ID certificate)"
 codesign --force --sign - "$APP"
 

@@ -86,6 +86,9 @@ jobs:
           set -euo pipefail
           bash -n scripts/build.sh scripts/build_zsign.sh sample/build_sample.sh
           ls -l build/KTerm.ipa build/hello.dylib
+          test -f build/KTerm.app/Assets.car
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' build/KTerm.app/Info.plist
+          ls -l build/KTerm.app/Assets.car
           unzip -l build/KTerm.ipa
           file build/KTerm.app/KTerm
           file build/hello.dylib

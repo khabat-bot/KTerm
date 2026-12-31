@@ -8,6 +8,16 @@
 	<string>KTerm</string>
 	<key>CFBundleExecutable</key>
 	<string>KTerm</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleIconName</key>
+			<string>AppIcon</string>
+		</dict>
+	</dict>
 	<key>CFBundleIdentifier</key>
 	<string>com.khabat.kterm</string>
 	<key>CFBundleInfoDictionaryVersion</key>
