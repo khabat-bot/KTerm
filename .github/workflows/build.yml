@@ -26,11 +26,21 @@ jobs:
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
           echo "SDK path: $(xcrun --sdk iphoneos --show-sdk-path)"
 
+      - name: Cache zsign and OpenSSL for iOS
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-cache/zsign/ios
+            .build-cache/zsign/BUILD.txt
+          key: kterm-zsign-${{ runner.os }}-${{ hashFiles('scripts/zsign.patch', 'scripts/build_zsign.sh') }}
+          restore-keys: |
+            kterm-zsign-${{ runner.os }}-
+
       - name: Cache Swift module cache
         uses: actions/cache@v4
         with:
           path: .build-cache/module-cache
-          key: kterm-swift-${{ runner.os }}-${{ hashFiles('app/KTerm/*.swift', 'app/KTerm/*.c', 'app/KTerm/*.h', 'app/KTerm/Info.plist', 'scripts/build.sh') }}
+          key: kterm-swift-${{ runner.os }}-${{ hashFiles('app/KTerm/*.swift', 'app/KTerm/*.c', 'app/KTerm/*.cpp', 'app/KTerm/*.h', 'app/KTerm/Info.plist', 'scripts/build.sh', 'scripts/build_zsign.sh', 'scripts/zsign.patch') }}
           restore-keys: |
             kterm-swift-${{ runner.os }}-
 
@@ -74,10 +84,12 @@ jobs:
       - name: Verify build outputs
         run: |
           set -euo pipefail
+          bash -n scripts/build.sh scripts/build_zsign.sh sample/build_sample.sh
           ls -l build/KTerm.ipa build/hello.dylib
           unzip -l build/KTerm.ipa
           file build/KTerm.app/KTerm
           file build/hello.dylib
+          lipo -info build/KTerm.app/KTerm
           echo "App Mach-O minimum/build platform:"
           xcrun vtool -show-build build/KTerm.app/KTerm | head -20
           echo "Dylib Mach-O minimum/build platform:"
@@ -103,9 +115,9 @@ jobs:
             echo "- \`KTerm-sample-dylib\` for the test program."
             echo ""
             if [[ "${SAMPLE_SIGNING}" == signed* ]]; then
-              echo "The sample dylib was signed with \`IOS_CERT_P12\`. It loads without JIT only if this cert is the same cert that signs KTerm on the phone."
+              echo "The sample dylib was signed with \`IOS_CERT_P12\`. Import the same certificate into KTerm (or use the same cert on the phone) to sign and load dylibs on the device."
             else
-              echo "No \`IOS_CERT_P12\` secret is set, so the sample dylib is ad-hoc signed. Launch KTerm with JIT (StikDebug or LiveContainer) to load it, or sign the dylib with the same cert as KTerm."
+              echo "No \`IOS_CERT_P12\` secret is set, so the sample dylib is ad-hoc signed. On iOS 26/27 an ad-hoc dylib does not load, even with JIT on. Import your Apple ID certificate into KTerm (\`cert import\`) so KTerm signs the dylib on the phone before loading it."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

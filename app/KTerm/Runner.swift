@@ -1,5 +1,4 @@
 import Foundation
-import Combine
 import Darwin
 
 // csops is a libsystem kernel call. It is not in the public headers.
@@ -44,7 +43,7 @@ private func readRuntimeFlags() -> RuntimeFlags {
 private func describeFlags(_ flags: RuntimeFlags) -> String {
     let jit = flags.debugged ? "ON" : "OFF"
     let gta = flags.getTaskAllow ? "ON" : "OFF"
-    return "JIT/debugger flag (CS_DEBUGGED): \(jit), get-task-allow flag: \(gta)"
+    return "JIT/debugger flag (CS_DEBUGGED): \(jit), get-task-allow flag: \(gta). These flags do not change the code signature check."
 }
 
 private func signalName(_ sig: Int32) -> String {
@@ -111,90 +110,90 @@ private final class Session {
     }
 }
 
-final class ConsoleModel: ObservableObject {
-    @Published var output: String = ""
-    @Published var input: String = ""
-    @Published var isRunning: Bool = false
-    @Published var statusText: String = ""
+final class ConsoleModel {
+    var onAppend: ((String) -> Void)?
+    var onClear: (() -> Void)?
+    var onRunningChange: ((Bool) -> Void)?
 
+    private(set) var isRunning = false
     private var session: Session?
 
-    init() {
-        let flags = refreshStatus()
-        var text = "KTerm 0.1.0\n"
+    func start() {
+        let flags = readRuntimeFlags()
+        var text = "KTerm 0.2.0\n"
         text += describeFlags(flags) + "\n\n"
         text += "Type help for commands.\n"
-        text += "Put compiled arm64 dylibs in Documents (Files app > On My iPhone > KTerm).\n"
-        output = text
+        text += "Put compiled arm64 dylibs in Documents (Files app > On My iPhone > KTerm).\n\n"
+        emit(text)
     }
 
     func submit(_ rawLine: String) {
-        _ = refreshStatus()
-
         if isRunning {
             guard let current = session else {
-                appendLine("[Program is still starting. Try again in a moment.]")
+                emitLine("[The program is still starting. Try again in a moment.]")
                 return
             }
             if rawLine == ":eof" {
                 current.closeStdinIfNeeded()
-                appendLine("[stdin closed]")
+                emitLine("[stdin closed]")
                 return
             }
-            appendLine("> " + rawLine)
+            emitLine("> " + rawLine)
             current.writeStdin(rawLine + "\n")
             return
         }
 
-        appendLine("$ " + rawLine)
+        emitLine("$ " + rawLine)
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         let command = parts[0].lowercased()
-        let argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
 
         switch command {
         case "help":
-            appendLine(helpText())
+            emitLine(helpText())
         case "clear":
-            output = ""
+            outputClear()
         case "ls":
-            appendLine(listDocuments())
+            emitLine(listDocuments())
         case "run":
             if argument.isEmpty {
-                appendLine("Usage: run <name>   (for example: run hello.dylib)")
+                emitLine("Usage: run <name>   (for example: run hello.dylib)")
             } else {
                 startRun(name: argument)
             }
+        case "cert":
+            handleCert(argument: argument)
         default:
-            appendLine("Unknown command: \(command). Type help for the command list.")
+            emitLine("Unknown command: \(command). Type help for the command list.")
         }
     }
 
     // MARK: - Commands
 
-    @discardableResult
-    private func refreshStatus() -> RuntimeFlags {
-        let flags = readRuntimeFlags()
-        let jit = flags.debugged ? "on" : "off"
-        let gta = flags.getTaskAllow ? "on" : "off"
-        statusText = "JIT/debugger: \(jit) · get-task-allow: \(gta)"
-        return flags
-    }
-
     private func helpText() -> String {
-        let flags = refreshStatus()
+        let flags = readRuntimeFlags()
+        let certLine = ZSigner.shared.hasIdentity()
+            ? "Your signing certificate is imported. KTerm signs dylibs on this phone before it loads them."
+            : "No signing certificate is imported. Type cert to see how to add one."
         return """
         Commands:
           help          show this list
           clear         clear the screen
           ls            list files in Documents
           run <name>    load Documents/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          cert          show the signing certificate status
+          cert import <file.p12> [password]
+                        import your Apple ID certificate into KTerm
+          cert clear    remove the imported certificate
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
         The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
         stdout and stderr are captured live. The exit code is shown when it ends.
+
+        \(certLine)
 
         \(describeFlags(flags))
         """
@@ -216,10 +215,90 @@ final class ConsoleModel: ObservableObject {
         for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let name = url.lastPathComponent
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            let mark = name.hasSuffix(".dylib") ? "  [dylib]" : ""
+            var mark = ""
+            if name.hasSuffix(".dylib") {
+                mark = "  [dylib]"
+            } else if name.lowercased().hasSuffix(".p12") {
+                mark = "  [certificate]"
+            }
             lines.append("  \(name)  (\(size) bytes)\(mark)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    private func handleCert(argument: String) {
+        let signer = ZSigner.shared
+        let parts = argument.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        let sub = parts.first?.lowercased() ?? ""
+        let rest = parts.count > 1 ? parts[1] : ""
+
+        switch sub {
+        case "":
+            var lines = ["Signing certificate:"]
+            lines.append("  Imported: \(signer.hasIdentity() ? "yes" : "no")")
+            lines.append("  App provisioning profile (embedded.mobileprovision): \(signer.hasEmbeddedProfile ? "present" : "missing")")
+            lines.append("")
+            lines.append(certHelpText())
+            emitLine(lines.joined(separator: "\n"))
+        case "clear":
+            signer.removeIdentity()
+            emitLine("Removed the signing certificate from KTerm.")
+        case "import":
+            if rest.isEmpty {
+                emitLine("Usage: cert import <file.p12> [password]")
+                emitLine("Put the .p12 file in Documents first (Files app > On My iPhone > KTerm).")
+                return
+            }
+            let first = rest.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            let fileName = first[0]
+            let password = first.count > 1 ? first[1] : ""
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let url = docs.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                emitLine("File not found: \(fileName) in Documents. Type ls to see the files.")
+                return
+            }
+            isRunning = true
+            onRunningChange?(true)
+            emitLine("[Checking \(fileName)...]")
+            Thread.detachNewThread { [weak self] in
+                do {
+                    let data = try Data(contentsOf: url)
+                    try signer.importIdentity(p12Data: data, password: password)
+                    self?.emitLine("Certificate imported and saved in the KTerm keychain.")
+                    self?.emitLine("You can delete \(fileName) from Documents now. Then run a dylib: run hello.dylib")
+                } catch {
+                    self?.emitLine("Could not import the certificate: \(error.localizedDescription)")
+                    self?.emitLine("")
+                    self?.emitLine(certHelpText())
+                }
+                DispatchQueue.main.async {
+                    self?.isRunning = false
+                    self?.onRunningChange?(false)
+                }
+            }
+        default:
+            emitLine("Unknown cert command: \(sub). Type cert for help.")
+        }
+    }
+
+    private func certHelpText() -> String {
+        return """
+        Why a certificate is needed:
+        iOS loads a dylib from Documents only if the dylib is signed with a certificate
+        the device trusts for the app's team. Unsigned and ad-hoc signed dylibs are refused
+        even with JIT on.
+
+        How to import your certificate:
+          1. Get the .p12 file and password for the Apple ID certificate that SideStore used
+             to sign KTerm. On a Mac, export it from Keychain Access (My Certificates).
+             If you already have the .p12 you gave SideStore, use that one.
+             SideStore keeps its own copy inside its app data. KTerm cannot read it.
+          2. Copy the .p12 into Documents: Files app > On My iPhone > KTerm.
+          3. Type: cert import yourcert.p12 yourpassword
+             The password is shown on screen as you type it, so type clear after.
+          4. Run the dylib again. KTerm signs a copy on this phone and loads that copy.
+        """
     }
 
     // MARK: - Run
@@ -230,25 +309,47 @@ final class ConsoleModel: ObservableObject {
         let url = docs.appendingPathComponent(fileName)
 
         guard FileManager.default.fileExists(atPath: url.path) else {
-            appendLine("File not found: \(fileName) in Documents.")
-            appendLine("Put it in the Files app under On My iPhone > KTerm, or type ls to see the files there.")
+            emitLine("File not found: \(fileName) in Documents.")
+            emitLine("Put it in the Files app under On My iPhone > KTerm, or type ls to see the files there.")
             return
         }
 
         isRunning = true
         session = nil
+        onRunningChange?(true)
         let path = url.path
 
         Thread.detachNewThread { [weak self] in
-            self?.runOnBackground(path: path, fileName: fileName)
+            self?.runOnBackground(originalPath: path, fileName: fileName)
         }
     }
 
-    private func runOnBackground(path: String, fileName: String) {
-        guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
+    private func runOnBackground(originalPath: String, fileName: String) {
+        var loadPath = originalPath
+        var signingFailure: String?
+
+        let signer = ZSigner.shared
+        if signer.hasIdentity() {
+            emitLine("[Signing \(fileName) with your certificate...]")
+            do {
+                let signedURL = try signer.sign(
+                    inputURL: URL(fileURLWithPath: originalPath),
+                    fileName: fileName,
+                    identifier: Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+                )
+                loadPath = signedURL.path
+                emitLine("[Signed. Loading the signed copy.]")
+            } catch {
+                signingFailure = error.localizedDescription
+                emitLine("[Could not sign \(fileName): \(signingFailure ?? "unknown error")]")
+                emitLine("[Trying the original file.]")
+            }
+        }
+
+        guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_LOCAL) else {
             let message = dlerrorText()
             DispatchQueue.main.async {
-                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message))
+                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message, signingFailure: signingFailure))
                 self.finishRun()
             }
             return
@@ -366,7 +467,7 @@ final class ConsoleModel: ObservableObject {
         session?.closeStdinIfNeeded()
         session = nil
         isRunning = false
-        _ = refreshStatus()
+        onRunningChange?(false)
     }
 
     private func dlerrorText() -> String {
@@ -376,27 +477,45 @@ final class ConsoleModel: ObservableObject {
         return "unknown error"
     }
 
-    private func dlopenFailureMessage(fileName: String, error: String) -> String {
-        let flags = readRuntimeFlags()
+    private func looksLikeSignatureError(_ error: String) -> Bool {
         let lower = error.lowercased()
-        let looksLikeSignature = lower.contains("signature") || lower.contains("code signature")
+        return lower.contains("signature") || lower.contains("cdhash") || lower.contains("code sign")
+    }
 
+    private func dlopenFailureMessage(fileName: String, error: String, signingFailure: String?) -> String {
+        let flags = readRuntimeFlags()
         var lines: [String] = []
         lines.append("Could not load \(fileName).")
         lines.append("System error: \(error)")
         lines.append("")
 
-        if looksLikeSignature {
-            lines.append("What this means: iOS refused the dylib because it is unsigned, ad-hoc signed, or signed with a different identity than KTerm.")
-            lines.append("KTerm loads the dylib as native arm64 code in its own process. iOS allows that in two ways:")
+        if let signingFailure = signingFailure {
+            lines.append("KTerm tried to sign the dylib on this phone, but signing failed:")
+            lines.append(signingFailure)
             lines.append("")
-            lines.append("Way 1: Sign the dylib with the same Apple ID certificate that signed KTerm on this phone.")
-            lines.append("  On a Mac: codesign --force --sign \"Apple Development: your@email\" \(fileName)")
-            lines.append("  Then copy it to Documents again and run it. This works without JIT.")
-            lines.append("")
-            lines.append("Way 2: Launch KTerm with JIT enabled.")
-            lines.append("  Use StikDebug with the universal script, or launch KTerm from LiveContainer with JIT on.")
-            lines.append("  Then run the dylib again. The same unsigned or ad-hoc dylib can load.")
+            lines.append("Check that the imported certificate is the Apple ID certificate that SideStore used to sign KTerm, and that the password is correct.")
+            lines.append("Import it again: cert import <file.p12> <password>")
+            lines.append("Or remove it with: cert clear")
+        } else if looksLikeSignatureError(error) {
+            if ZSigner.shared.hasIdentity() {
+                lines.append("iOS refused the code signature on the dylib.")
+                lines.append("KTerm signed the copy with your imported certificate, but iOS still refused it.")
+                lines.append("Signing may not have completed, or the certificate does not match this install of KTerm.")
+                lines.append("Import the certificate again: cert clear, then cert import <file.p12> <password>.")
+            } else {
+                lines.append("What this means: iOS refused the code signature on the dylib.")
+                lines.append("An unsigned or ad-hoc signed dylib will not load, even with JIT or a debugger on.")
+                lines.append("The file must be signed with the Apple ID certificate that SideStore used to sign KTerm.")
+                lines.append("")
+                lines.append("KTerm does not have your signing certificate yet.")
+                lines.append("Do this:")
+                lines.append("  1. Get the .p12 file and password for that certificate. On a Mac, export it from")
+                lines.append("     Keychain Access (My Certificates). Or use the .p12 you gave SideStore.")
+                lines.append("     SideStore keeps its own copy in its app data. KTerm cannot read it.")
+                lines.append("  2. Copy the .p12 into Documents: Files app > On My iPhone > KTerm.")
+                lines.append("  3. Type: cert import <file.p12> <password>")
+                lines.append("  4. Run the dylib again. KTerm signs a copy on this phone and loads it.")
+            }
         } else {
             lines.append("Check that the file is an arm64 iOS dylib built for this phone.")
             lines.append("A dylib built for a Mac, the simulator, or another CPU cannot load.")
@@ -410,14 +529,36 @@ final class ConsoleModel: ObservableObject {
 
     // MARK: - Output
 
-    private func appendLine(_ text: String) {
-        appendOutput(text + "\n")
+    private func emit(_ text: String) {
+        if Thread.isMainThread {
+            onAppend?(text)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onAppend?(text)
+            }
+        }
     }
 
+    private func emitLine(_ text: String) {
+        emit(text + "\n")
+    }
+
+    // Background threads can call this; it hops to the main thread.
     private func appendOutput(_ text: String) {
-        output += text
-        if output.count > 300_000 {
-            output = String(output.suffix(200_000))
+        emit(text)
+    }
+
+    private func appendLine(_ text: String) {
+        emit(text + "\n")
+    }
+
+    private func outputClear() {
+        if Thread.isMainThread {
+            onClear?()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onClear?()
+            }
         }
     }
 }
