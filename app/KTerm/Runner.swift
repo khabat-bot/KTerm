@@ -114,17 +114,33 @@ final class ConsoleModel {
     var onAppend: ((String) -> Void)?
     var onClear: (() -> Void)?
     var onRunningChange: ((Bool) -> Void)?
+    var onPromptChange: (() -> Void)?
 
-    private(set) var isRunning = false
+    private(set) var isRunning = false {
+        didSet { onPromptChange?() }
+    }
+    private let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private lazy var shell: Shell = {
+        let shell = Shell(documentsURL: self.documentsURL)
+        shell.onDirectoryChange = { [weak self] in
+            self?.onPromptChange?()
+        }
+        return shell
+    }()
     private var session: Session?
+
+    var promptText: String {
+        isRunning ? ">" : shell.folderName + " $"
+    }
 
     func start() {
         let flags = readRuntimeFlags()
         var text = "KTerm 0.2.0\n"
         text += describeFlags(flags) + "\n\n"
-        text += "Type help for commands.\n"
+        text += "Type help for commands. The current folder is Documents.\n"
         text += "Put compiled arm64 dylibs in Documents (Files app > On My iPhone > KTerm).\n\n"
         emit(text)
+        onPromptChange?()
     }
 
     func submit(_ rawLine: String) {
@@ -143,31 +159,39 @@ final class ConsoleModel {
             return
         }
 
-        emitLine("$ " + rawLine)
+        emitLine(promptText + " " + rawLine)
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        let command = parts[0].lowercased()
-        let argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        let tokens: [Shell.Token]
+        do {
+            tokens = try Shell.tokenize(trimmed)
+        } catch let error as ShellError {
+            emitLine(error.message)
+            return
+        } catch {
+            emitLine("Could not read the command.")
+            return
+        }
+        guard let firstToken = tokens.first else { return }
+        guard case .word(let commandWord) = firstToken else {
+            emitLine("Missing command. Type help for the command list.")
+            return
+        }
+        let command = commandWord.lowercased()
+        let rest = Array(tokens.dropFirst())
 
         switch command {
         case "help":
             emitLine(helpText())
         case "clear":
             outputClear()
-        case "ls":
-            emitLine(listDocuments())
         case "run":
-            if argument.isEmpty {
-                emitLine("Usage: run <name>   (for example: run hello.dylib)")
-            } else {
-                startRun(name: argument)
-            }
+            runCommand(tokens: rest)
         case "cert":
-            handleCert(argument: argument)
+            handleCert(tokens: rest)
         default:
-            emitLine("Unknown command: \(command). Type help for the command list.")
+            emit(shell.runBuiltin(command: command, tokens: rest))
         }
     }
 
@@ -182,12 +206,29 @@ final class ConsoleModel {
         Commands:
           help          show this list
           clear         clear the screen
-          ls            list files in Documents
-          run <name>    load Documents/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          pwd           show the current folder path
+          cd [folder]   go to a folder (use .. for parent; no name goes to Documents)
+          ls [-a] [folder]
+                        list files (folders end with /; -a shows hidden files)
+          cat <file>... print file contents
+          echo <text>   print text; echo text > file writes to a file
+          mkdir [-p] <folder>...
+                        make folders (-p also makes parent folders)
+          touch <file>... create empty files
+          cp [-r] <source> <destination>
+                        copy a file or folder
+          mv <source> <destination>
+                        move or rename a file or folder
+          rm [-r] <path>...
+                        remove files; -r removes folders
+          run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
           cert          show the signing certificate status
           cert import <file.p12> [password]
                         import your Apple ID certificate into KTerm
           cert clear    remove the imported certificate
+
+        Files stay inside Documents. Put quotes around names with spaces,
+        for example: cat "my file.txt"
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
         The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
@@ -199,38 +240,37 @@ final class ConsoleModel {
         """
     }
 
-    private func listDocuments() -> String {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: docs,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-
-        if urls.isEmpty {
-            return "Documents is empty.\nPut a compiled arm64 dylib here through the Files app: On My iPhone > KTerm."
-        }
-
-        var lines = ["Documents:"]
-        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let name = url.lastPathComponent
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            var mark = ""
-            if name.hasSuffix(".dylib") {
-                mark = "  [dylib]"
-            } else if name.lowercased().hasSuffix(".p12") {
-                mark = "  [certificate]"
+    private func runCommand(tokens: [Shell.Token]) {
+        var names: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                names.append(word)
+            case .redirect(_):
+                emitLine("run: redirect (>) is not supported here.")
+                return
             }
-            lines.append("  \(name)  (\(size) bytes)\(mark)")
         }
-        return lines.joined(separator: "\n")
+        if names.count != 1 || names[0].isEmpty {
+            emitLine("Usage: run <name>   (for example: run hello.dylib)")
+            return
+        }
+        startRun(name: names[0])
     }
 
-    private func handleCert(argument: String) {
+    private func handleCert(tokens: [Shell.Token]) {
         let signer = ZSigner.shared
-        let parts = argument.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        let sub = parts.first?.lowercased() ?? ""
-        let rest = parts.count > 1 ? parts[1] : ""
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("cert: redirect (>) is not supported here.")
+                return
+            }
+        }
+        let sub = words.first?.lowercased() ?? ""
 
         switch sub {
         case "":
@@ -244,14 +284,13 @@ final class ConsoleModel {
             signer.removeIdentity()
             emitLine("Removed the signing certificate from KTerm.")
         case "import":
-            if rest.isEmpty {
+            if words.count < 2 {
                 emitLine("Usage: cert import <file.p12> [password]")
                 emitLine("Put the .p12 file in Documents first (Files app > On My iPhone > KTerm).")
                 return
             }
-            let first = rest.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            let fileName = first[0]
-            let password = first.count > 1 ? first[1] : ""
+            let fileName = words[1]
+            let password = words.count > 2 ? words[2...].joined(separator: " ") : ""
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             let url = docs.appendingPathComponent(fileName)
             guard FileManager.default.fileExists(atPath: url.path) else {
@@ -306,11 +345,10 @@ final class ConsoleModel {
 
     private func startRun(name: String) {
         let fileName = name.hasSuffix(".dylib") ? name : name + ".dylib"
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url = docs.appendingPathComponent(fileName)
+        let url = shell.currentDirectory.appendingPathComponent(fileName)
 
         guard FileManager.default.fileExists(atPath: url.path) else {
-            emitLine("File not found: \(fileName) in Documents.")
+            emitLine("File not found: \(fileName) in \(shell.folderName).")
             emitLine("Put it in the Files app under On My iPhone > KTerm, or type ls to see the files there.")
             return
         }
