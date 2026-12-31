@@ -34,6 +34,7 @@ if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
 fi
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+HOST_SDK="$(xcrun --sdk macosx --show-sdk-path)"
 IOS_CC="$(xcrun --sdk iphoneos -f clang)"
 HOST_CC="$(xcrun --sdk macosx -f clang)"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -111,6 +112,7 @@ ar rcs "$OUT/libtcc.a" "$WORK/libtcc-ios.o"
 
 echo "==> Compiling the macOS test compiler that targets arm64 iOS"
 "$HOST_CC" \
+  -isysroot "$HOST_SDK" \
   -O2 \
   -DNDEBUG \
   -DTCC_TARGET_ARM64 \
