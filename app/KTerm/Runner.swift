@@ -110,6 +110,190 @@ private final class Session {
     }
 }
 
+private final class StopFlag {
+    private let lock = NSLock()
+    private var stopped = false
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+}
+
+private enum ConnectResult {
+    case success(milliseconds: Double)
+    case failed(milliseconds: Double, message: String)
+    case cancelled
+}
+
+private func monotonicMilliseconds() -> Double {
+    Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
+}
+
+private func formatMilliseconds(_ value: Double) -> String {
+    String(format: "%.1f", value)
+}
+
+private func networkErrorText(_ code: Int32) -> String {
+    if let text = strerror(code) {
+        return String(cString: text)
+    }
+    return "error \(code)"
+}
+
+private func gaiErrorText(_ code: Int32) -> String {
+    if let text = gai_strerror(code) {
+        return String(cString: text)
+    }
+    return "error \(code)"
+}
+
+private func resolveHostAddresses(_ host: String) -> (addresses: [String], error: String?) {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var result: UnsafeMutablePointer<addrinfo>?
+    let status = getaddrinfo(host, nil, &hints, &result)
+    guard status == 0, let head = result else {
+        return ([], gaiErrorText(status))
+    }
+    defer { freeaddrinfo(head) }
+
+    var ipv4: [String] = []
+    var ipv6: [String] = []
+    var cursor: UnsafeMutablePointer<addrinfo>? = head
+    while let info = cursor {
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let code = getnameinfo(
+            info.pointee.ai_addr,
+            info.pointee.ai_addrlen,
+            &buffer,
+            socklen_t(buffer.count),
+            nil,
+            0,
+            NI_NUMERICHOST
+        )
+        if code == 0 {
+            let address = String(cString: buffer)
+            if info.pointee.ai_family == AF_INET {
+                if !ipv4.contains(address) { ipv4.append(address) }
+            } else if info.pointee.ai_family == AF_INET6 {
+                if !ipv6.contains(address) { ipv6.append(address) }
+            }
+        }
+        cursor = info.pointee.ai_next
+    }
+    if ipv4.isEmpty && ipv6.isEmpty {
+        return ([], "no IP address found")
+    }
+    return (ipv4 + ipv6, nil)
+}
+
+private func connectOnce(
+    info: UnsafeMutablePointer<addrinfo>,
+    timeoutMilliseconds: Int,
+    stop: StopFlag
+) -> ConnectResult {
+    let start = monotonicMilliseconds()
+    let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+    guard fd >= 0 else {
+        return .failed(milliseconds: 0, message: networkErrorText(errno))
+    }
+    defer { close(fd) }
+
+    let currentFlags = fcntl(fd, F_GETFL, 0)
+    guard currentFlags >= 0 else {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+    }
+    guard fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK) >= 0 else {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+    }
+
+    let result = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
+    if result == 0 {
+        return .success(milliseconds: monotonicMilliseconds() - start)
+    }
+    let connectError = errno
+    if connectError != EINPROGRESS {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(connectError))
+    }
+
+    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    var remaining = timeoutMilliseconds
+    while remaining > 0 {
+        if stop.isStopped {
+            return .cancelled
+        }
+        let slice = min(remaining, 100)
+        let pollResult = poll(&descriptor, 1, Int32(slice))
+        if pollResult > 0 {
+            var socketError: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length) != 0 {
+                return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+            }
+            if socketError == 0 {
+                return .success(milliseconds: monotonicMilliseconds() - start)
+            }
+            return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(socketError))
+        } else if pollResult == 0 {
+            remaining -= slice
+        } else {
+            if errno == EINTR {
+                continue
+            }
+            return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+        }
+    }
+    return .failed(milliseconds: monotonicMilliseconds() - start, message: "timed out")
+}
+
+private func attemptConnect(
+    addresses: UnsafeMutablePointer<addrinfo>,
+    timeoutMilliseconds: Int,
+    stop: StopFlag
+) -> ConnectResult {
+    var cursor: UnsafeMutablePointer<addrinfo>? = addresses
+    var lastMilliseconds = 0.0
+    var lastMessage = "connection failed"
+    while let info = cursor {
+        if stop.isStopped {
+            return .cancelled
+        }
+        let result = connectOnce(info: info, timeoutMilliseconds: timeoutMilliseconds, stop: stop)
+        switch result {
+        case .success(let milliseconds):
+            return .success(milliseconds: milliseconds)
+        case .failed(let milliseconds, let message):
+            lastMilliseconds = milliseconds
+            lastMessage = message
+        case .cancelled:
+            return .cancelled
+        }
+        cursor = info.pointee.ai_next
+    }
+    return .failed(milliseconds: lastMilliseconds, message: lastMessage)
+}
+
+private func sleepWhileNotStopped(seconds: Double, stop: StopFlag) {
+    let end = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000.0)
+    while !stop.isStopped {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= end {
+            break
+        }
+        let remainingMilliseconds = Double(end - now) / 1_000_000.0
+        Thread.sleep(forTimeInterval: min(remainingMilliseconds, 100.0) / 1000.0)
+    }
+}
+
 final class ConsoleModel {
     var onAppend: ((String) -> Void)?
     var onClear: (() -> Void)?
@@ -128,9 +312,16 @@ final class ConsoleModel {
         return shell
     }()
     private var session: Session?
+    private var pingStop: StopFlag?
 
     var promptText: String {
-        isRunning ? ">" : shell.folderName + " $"
+        if pingStop != nil { return "ping>" }
+        return isRunning ? ">" : shell.folderName + " $"
+    }
+
+    var placeholderText: String {
+        if pingStop != nil { return "type stop to stop ping" }
+        return isRunning ? "input for program" : "type a command"
     }
 
     func start() {
@@ -144,6 +335,10 @@ final class ConsoleModel {
     }
 
     func submit(_ rawLine: String) {
+        if pingStop != nil {
+            handlePingInput(rawLine)
+            return
+        }
         if isRunning {
             guard let current = session else {
                 emitLine("[The program is still starting. Try again in a moment.]")
@@ -190,6 +385,10 @@ final class ConsoleModel {
             runCommand(tokens: rest)
         case "cert":
             handleCert(tokens: rest)
+        case "ping":
+            pingCommand(tokens: rest)
+        case "nslookup", "host":
+            lookupCommand(name: command, tokens: rest)
         default:
             emit(shell.runBuiltin(command: command, tokens: rest))
         }
@@ -221,6 +420,11 @@ final class ConsoleModel {
                         move or rename a file or folder
           rm [-r] <path>...
                         remove files; -r removes folders
+          ping <host> [port]
+                        TCP connection check (not ICMP); 4 tries on port 443 or [port]
+          nslookup <host>
+                        look up the IP address of a host name
+          host <host>   same as nslookup
           run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
           cert          show the signing certificate status
           cert import <file.p12> [password]
@@ -229,6 +433,10 @@ final class ConsoleModel {
 
         Files stay inside Documents. Put quotes around names with spaces,
         for example: cat "my file.txt"
+
+        While ping runs, type stop or press Ctrl-C to stop it.
+        ping uses a TCP connection check, not ICMP, because a normal iOS app
+        cannot send ICMP packets.
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
         The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
@@ -339,6 +547,168 @@ final class ConsoleModel {
              The password is shown on screen as you type it, so type clear after.
           4. Run the dylib again. KTerm signs a copy on this phone and loads that copy.
         """
+    }
+
+    // MARK: - Network
+
+    private func handlePingInput(_ rawLine: String) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawLine.contains("\u{3}") || trimmed.lowercased() == "stop" {
+            stopPing()
+        } else {
+            emitLine("Ping is running. Type stop or press Ctrl-C to stop ping.")
+        }
+    }
+
+    private func stopPing() {
+        guard let stop = pingStop, !stop.isStopped else { return }
+        stop.stop()
+        emitLine("[Stopping ping...]")
+    }
+
+    private func pingCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("ping: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if words.isEmpty || words.count > 2 {
+            emitLine("Usage: ping <host> [port]   (port defaults to 443)")
+            emitLine("This sends TCP connections, not ICMP.")
+            return
+        }
+        let host = words[0]
+        var port = 443
+        if words.count == 2 {
+            guard let parsed = Int(words[1]), parsed >= 1, parsed <= 65535 else {
+                emitLine("ping: bad port: \(words[1]). Use a number from 1 to 65535.")
+                return
+            }
+            port = parsed
+        }
+        startPing(host: host, port: port)
+    }
+
+    private func startPing(host: String, port: Int) {
+        if pingStop != nil {
+            emitLine("Ping is already running. Type stop or press Ctrl-C to stop it.")
+            return
+        }
+        let stop = StopFlag()
+        pingStop = stop
+        isRunning = true
+        onRunningChange?(true)
+        emitLine("TCP ping to \(host) on port \(port) (not ICMP: this app can only open a TCP connection).")
+        emitLine("4 tries, 1 second apart. Type stop or press Ctrl-C to stop.")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runPing(host: host, port: port, stop: stop)
+        }
+    }
+
+    private func runPing(host: String, port: Int, stop: StopFlag) {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &result)
+        guard status == 0, let addresses = result else {
+            emitLine("ping: cannot resolve \(host): \(gaiErrorText(status))")
+            finishPing(stop: stop)
+            return
+        }
+        defer { freeaddrinfo(addresses) }
+
+        let tryCount = 4
+        let timeoutMilliseconds = 3000
+        var sent = 0
+        var connected = 0
+        var times: [Double] = []
+
+        for attempt in 1...tryCount {
+            if stop.isStopped { break }
+            let outcome = attemptConnect(addresses: addresses, timeoutMilliseconds: timeoutMilliseconds, stop: stop)
+            switch outcome {
+            case .cancelled:
+                break
+            case .success(let milliseconds):
+                sent += 1
+                connected += 1
+                times.append(milliseconds)
+                emitLine("try \(attempt): \(host) port \(port) TCP connected in \(formatMilliseconds(milliseconds)) ms")
+            case .failed(let milliseconds, let message):
+                sent += 1
+                emitLine("try \(attempt): \(host) port \(port) TCP failed (\(message)) in \(formatMilliseconds(milliseconds)) ms")
+            }
+            if stop.isStopped { break }
+            if attempt < tryCount {
+                sleepWhileNotStopped(seconds: 1.0, stop: stop)
+            }
+        }
+
+        let lost = sent - connected
+        let lossPercent = sent > 0 ? Int((Double(lost) / Double(sent) * 100.0).rounded()) : 0
+        emitLine("")
+        emitLine("--- \(host) TCP check on port \(port) (not ICMP) ---")
+        if sent == 0 {
+            emitLine("No tries finished.")
+        } else {
+            emitLine("\(sent) tries, \(connected) connected, \(lost) failed, \(lossPercent)% loss")
+            if !times.isEmpty, let minTime = times.min(), let maxTime = times.max() {
+                let average = times.reduce(0.0, +) / Double(times.count)
+                emitLine("time: min \(formatMilliseconds(minTime)) ms, avg \(formatMilliseconds(average)) ms, max \(formatMilliseconds(maxTime)) ms")
+            }
+        }
+        if stop.isStopped {
+            emitLine("Stopped by user.")
+        }
+        finishPing(stop: stop)
+    }
+
+    private func finishPing(stop: StopFlag) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.pingStop === stop else { return }
+            self.pingStop = nil
+            self.isRunning = false
+            self.onRunningChange?(false)
+        }
+    }
+
+    private func lookupCommand(name: String, tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("\(name): redirect (>) is not supported here.")
+                return
+            }
+        }
+        guard words.count == 1, !words[0].isEmpty else {
+            emitLine("Usage: \(name) <host>")
+            return
+        }
+        let host = words[0]
+        emitLine("[Looking up \(host)...]")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lookup = resolveHostAddresses(host)
+            var output = ""
+            if let error = lookup.error {
+                output = "\(name): cannot resolve \(host): \(error)\n"
+            } else {
+                output = "Name: \(host)\n"
+                for address in lookup.addresses {
+                    output += "Address: \(address)\n"
+                }
+            }
+            self?.emit(output)
+        }
     }
 
     // MARK: - Run
