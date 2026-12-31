@@ -2,7 +2,7 @@ import UIKit
 
 // Full-screen console built with UIKit so the keyboard, rotation, and scrolling
 // behave reliably on every screen size.
-final class TerminalViewController: UIViewController, UITextFieldDelegate, UIScrollViewDelegate {
+final class TerminalViewController: UIViewController, UITextFieldDelegate, UITextViewDelegate, UIScrollViewDelegate {
     private let model = ConsoleModel()
 
     private let textView = UITextView()

@@ -261,6 +261,7 @@ final class ConsoleModel {
             isRunning = true
             onRunningChange?(true)
             emitLine("[Checking \(fileName)...]")
+            let help = certHelpText()
             Thread.detachNewThread { [weak self] in
                 do {
                     let data = try Data(contentsOf: url)
@@ -270,7 +271,7 @@ final class ConsoleModel {
                 } catch {
                     self?.emitLine("Could not import the certificate: \(error.localizedDescription)")
                     self?.emitLine("")
-                    self?.emitLine(certHelpText())
+                    self?.emitLine(help)
                 }
                 DispatchQueue.main.async {
                     self?.isRunning = false
