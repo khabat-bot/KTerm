@@ -56,6 +56,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
                     move or rename a file or folder
       rm [-r] <path>...
                     remove files; -r removes folders
+      ping <host> [port]
+                    TCP connection check (not ICMP); 4 tries on port 443 or [port]
+      nslookup <host>
+                    look up the IP address of a host name
+      host <host>   same as nslookup
       run <name>    load <current folder>/<name> (adds .dylib if missing) and run it
       cert          show the signing certificate status
       cert import <file.p12> [password]
@@ -64,6 +69,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
       :eof          close the program's stdin while a program runs
 
     Files stay inside Documents. Put quotes around names with spaces.
+    While ping runs, type stop or press Ctrl-C to stop it.
 
     Run a dylib:
       1. Copy a dylib here, for example hello.dylib.

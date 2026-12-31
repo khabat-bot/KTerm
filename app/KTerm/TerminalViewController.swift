@@ -43,8 +43,7 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
             self?.setRunning(running)
         }
         model.onPromptChange = { [weak self] in
-            guard let self = self else { return }
-            self.promptLabel.text = self.model.promptText
+            self?.refreshPrompt()
         }
         model.start()
     }
@@ -184,13 +183,17 @@ final class TerminalViewController: UIViewController, UITextFieldDelegate, UITex
         }
     }
 
-    private func setRunning(_ running: Bool) {
+    private func refreshPrompt() {
         promptLabel.text = model.promptText
-        let placeholder = running ? "input for program" : "type a command"
+        let placeholder = model.placeholderText
         textField.attributedPlaceholder = NSAttributedString(
             string: placeholder,
             attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.32), .font: inputFont]
         )
+    }
+
+    private func setRunning(_ running: Bool) {
+        refreshPrompt()
     }
 
     // MARK: - Output
