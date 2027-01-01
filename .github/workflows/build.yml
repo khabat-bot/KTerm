@@ -85,7 +85,7 @@ jobs:
           xcrun nm -u build/tcc-hello.dylib | grep _puts
           xcrun otool -l build/tcc-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 
-      - name: Test libtcc API used by the app (cc shim) compiling phone_hello.c
+      - name: Test libtcc API used by the app (cc shim) compiling main programs
         run: |
           set -euo pipefail
           TCC_DIR=".build-cache/tcc/ios"
@@ -95,15 +95,17 @@ jobs:
           "$HOST_CC" -isysroot "$HOST_SDK" -O2 -I"$TCC_DIR/headers" -c app/KTerm/tcc_shim.c -o build/tcc_shim_host.o
           "$HOST_CC" -isysroot "$HOST_SDK" -O2 -c sample/tcc/tcc_api_test.c -o build/tcc_api_test.o
           "$HOST_CC" -isysroot "$HOST_SDK" build/tcc_shim_host.o build/tcc_api_test.o "$TCC_DIR/libtcc-host.a" -o build/tcc-api-test
-          build/tcc-api-test sample/tcc/phone_hello.c build/tcc-api-hello.dylib "$PWD/$TCC_DIR"
-          file build/tcc-api-hello.dylib | grep -E "Mach-O 64-bit.*arm64"
-          xcrun vtool -show-build build/tcc-api-hello.dylib | grep -E "platform IOS|minos 16.0"
-          otool -L build/tcc-api-hello.dylib | grep libSystem
-          xcrun nm -u build/tcc-api-hello.dylib | grep _puts
-          xcrun nm -gU build/tcc-api-hello.dylib | grep kterm_main
-          xcrun otool -l build/tcc-api-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+          build/tcc-api-test sample/tcc/phone_hello.c build/tcc-api-hello "$PWD/$TCC_DIR"
+          file build/tcc-api-hello | grep -E "Mach-O 64-bit.*arm64"
+          file build/tcc-api-hello | grep -i executable
+          xcrun vtool -show-build build/tcc-api-hello | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-hello | grep libSystem
+          xcrun nm -u build/tcc-api-hello | grep _puts
+          xcrun nm -gU build/tcc-api-hello | grep -E "_main$"
+          xcrun otool -l build/tcc-api-hello | grep -A3 "cmd LC_MAIN" | grep -q "entryoff"
+          xcrun otool -l build/tcc-api-hello | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
           set +e
-          build/tcc-api-test sample/tcc/bad.c build/tcc-bad.dylib "$PWD/$TCC_DIR" > build/tcc-bad.log 2>&1
+          build/tcc-api-test sample/tcc/bad.c build/tcc-bad "$PWD/$TCC_DIR" > build/tcc-bad.log 2>&1
           BAD_STATUS=$?
           set -e
           cat build/tcc-bad.log
@@ -113,17 +115,30 @@ jobs:
           fi
           grep -E "bad.c:[0-9]+: error:" build/tcc-bad.log
           grep -F "cc: hint:" build/tcc-bad.log
-          if [ -e build/tcc-bad.dylib ]; then
-            echo "error: bad.c produced a dylib" >&2
+          if [ -e build/tcc-bad ]; then
+            echo "error: bad.c produced a program" >&2
             exit 1
           fi
-          build/tcc-api-test sample/tcc/real_example.c build/tcc-api-real.dylib "$PWD/$TCC_DIR"
-          file build/tcc-api-real.dylib | grep -E "Mach-O 64-bit.*arm64"
-          xcrun vtool -show-build build/tcc-api-real.dylib | grep -E "platform IOS|minos 16.0"
-          otool -L build/tcc-api-real.dylib | grep libSystem
-          xcrun nm -u build/tcc-api-real.dylib | grep -E "_malloc|_snprintf|_qsort|_sqrt"
-          xcrun nm -gU build/tcc-api-real.dylib | grep kterm_main
-          xcrun otool -l build/tcc-api-real.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+          build/tcc-api-test sample/tcc/real_example.c build/tcc-api-real "$PWD/$TCC_DIR"
+          file build/tcc-api-real | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-api-real | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-real | grep libSystem
+          xcrun nm -u build/tcc-api-real | grep -E "_malloc|_snprintf|_qsort|_sqrt"
+          xcrun nm -gU build/tcc-api-real | grep -E "_main$"
+          xcrun otool -l build/tcc-api-real | grep -A3 "cmd LC_MAIN" | grep -q "entryoff"
+          xcrun otool -l build/tcc-api-real | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+
+      - name: Test executable-to-dylib patcher
+        run: |
+          set -euo pipefail
+          xcrun swiftc app/KTerm/MachOProgram.swift sample/macho/main.swift -o build/macho-test
+          build/macho-test build/tcc-api-hello build/tcc-api-patched
+          file build/tcc-api-patched | grep -E "Mach-O 64-bit.*shared library"
+          xcrun otool -l build/tcc-api-patched | grep -A3 "segname __PAGEZERO" | grep -Eq "vmsize 0x0*4000"
+          xcrun otool -l build/tcc-api-patched | grep -A3 "cmd LC_ID_DYLIB" | grep -q "tcc-api-hello"
+          xcrun otool -l build/tcc-api-patched | grep -A3 "cmd LC_MAIN" | grep -q "entryoff"
+          codesign --force --sign - build/tcc-api-patched
+          codesign --verify --verbose build/tcc-api-patched
 
       - name: Build sample dylib (ad-hoc or signed with repo secret)
         id: sample

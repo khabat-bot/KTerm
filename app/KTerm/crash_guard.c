@@ -1,9 +1,18 @@
 #include "crash_guard.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+extern int posix_openpt(int);
+extern int grantpt(int);
+extern int unlockpt(int);
+extern char *ptsname(int);
 
 static sigjmp_buf g_jmp;
 static volatile sig_atomic_t g_crash_signal = 0;
@@ -26,6 +35,47 @@ void kterm_interrupt_program(void) {
 
 void kterm_clear_pending_interrupt(void) {
     g_pending_interrupt = 0;
+}
+
+int kterm_open_output_pty(int *masterOut, int *slaveOut) {
+    if (masterOut == NULL || slaveOut == NULL) {
+        return -1;
+    }
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) {
+        return -1;
+    }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return -1;
+    }
+    const char *name = ptsname(master);
+    if (name == NULL) {
+        close(master);
+        return -1;
+    }
+    int slave = open(name, O_RDWR | O_NOCTTY);
+    if (slave < 0) {
+        close(master);
+        return -1;
+    }
+    struct termios tio;
+    if (tcgetattr(slave, &tio) == 0) {
+        tio.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        tio.c_oflag &= ~OPOST;
+        tio.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        tio.c_cflag &= ~(CSIZE | PARENB);
+        tio.c_cflag |= CS8;
+        tcsetattr(slave, TCSANOW, &tio);
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = 24;
+    ws.ws_col = 80;
+    ioctl(slave, TIOCSWINSZ, &ws);
+    *masterOut = master;
+    *slaveOut = slave;
+    return 0;
 }
 
 int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *out_signal) {

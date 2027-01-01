@@ -54,6 +54,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         .font: bodyFont,
         .foregroundColor: inputColor,
     ]
+    private let ansiRenderer = AnsiTextRenderer()
 
     // Text storage layout:
     // [0 ..< committedLength)            output
@@ -102,6 +103,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             self?.handleModelClear()
         }
         model.onRunningChange = { [weak self] _ in
+            self?.ansiRenderer.reset()
             self?.refreshPrompt()
         }
         model.onPromptChange = { [weak self] in
@@ -345,10 +347,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 .foregroundColor: outputColor,
             ])
         case .normal:
-            return NSAttributedString(string: text, attributes: [
-                .font: bodyFont,
-                .foregroundColor: outputColor,
-            ])
+            return ansiRenderer.render(text, baseFont: bodyFont, baseColor: outputColor)
         }
     }
 
@@ -436,6 +435,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func handleModelClear() {
+        ansiRenderer.reset()
         let hadTail = tailAttached && !tailDetached
         let input = hadTail ? currentInputText() : ""
         let cursor = hadTail ? currentCursorOffset() : 0
