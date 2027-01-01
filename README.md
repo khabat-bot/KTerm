@@ -199,7 +199,7 @@ The run summary shows which mode was used.
 
 ## Files
 
-- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, package manager (`Km.swift`, `KmDeb.swift`), certificate import and signing, zsign shim, and a small C crash guard
+- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, package manager (`Km.swift`, `KmDeb.swift`, `km_zstd.c`, `zstddeclib.c`), certificate import and signing, zsign shim, and a small C crash guard
 - `sample/hello.c`, `sample/build_sample.sh` - sample program and its build script
 - `scripts/build.sh` - builds the app and the unsigned IPA
 - `scripts/build_zsign.sh` - builds OpenSSL and patched zsign for arm64 iOS
@@ -210,6 +210,7 @@ The run summary shows which mode was used.
 
 - [MacBridge](https://github.com/liaojinxuan666-eng/MacBridge) for the idea of loading compiled arm64 code on sideloaded iOS.
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer) for the MH_EXECUTE-to-dylib and shrunk `__PAGEZERO` technique.
+- [zstd](https://github.com/facebook/zstd) (BSD/GPLv2) provides the bundled single-file decompressor for zstd-compressed `.deb` payloads.
 - [zsign](https://github.com/zhlynn/zsign) (MIT) signs dylibs on the phone.
 - [OpenSSL](https://github.com/openssl/openssl) 3.5 (Apache-2.0) provides libcrypto for zsign.
 - The on-device signing flow and the zsign patch come from the [dlopentest research](https://github.com/paulstraw/slashplayed/tree/main/research/dlopentest).

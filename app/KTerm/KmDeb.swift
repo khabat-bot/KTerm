@@ -47,6 +47,19 @@ private func karchive_read_free(_ archive: OpaquePointer) -> Int32
 @_silgen_name("archive_error_string")
 private func karchive_error_string(_ archive: OpaquePointer) -> UnsafePointer<CChar>?
 
+@_silgen_name("kterm_km_zstd_decompress")
+private func kterm_km_zstd_decompress(
+    _ src: UnsafeRawPointer?,
+    _ srcSize: Int,
+    _ outData: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?,
+    _ outSize: UnsafeMutablePointer<Int>?,
+    _ message: UnsafeMutablePointer<CChar>?,
+    _ messageLen: Int
+) -> Int32
+
+@_silgen_name("kterm_km_free")
+private func kterm_km_free(_ ptr: UnsafeMutableRawPointer?)
+
 enum KmDeb {
     private static let maxEntrySize = 128 * 1024 * 1024
     private static let archiveOK: Int32 = 0
@@ -167,7 +180,11 @@ enum KmDeb {
                 throw KmDebError.message("the .deb is truncated")
             }
             if name.hasPrefix("data.tar") {
-                return Data(bytes[dataStart..<(dataStart + size)])
+                let member = Data(bytes[dataStart..<(dataStart + size)])
+                if name.hasSuffix(".zst") || isZstd(member) {
+                    return try decompressZstd(member)
+                }
+                return member
             }
             offset = dataStart + size
             if size % 2 == 1 {
@@ -194,6 +211,39 @@ enum KmDeb {
             }
         }
         return data
+    }
+
+    private static func isZstd(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        let start = data.startIndex
+        return data[start] == 0x28 && data[start + 1] == 0xb5 && data[start + 2] == 0x2f && data[start + 3] == 0xfd
+    }
+
+    static func decompressZstd(_ data: Data) throws -> Data {
+        var output: UnsafeMutablePointer<UInt8>?
+        var outputSize = 0
+        var message = [CChar](repeating: 0, count: 512)
+        let result: Int32 = data.withUnsafeBytes { raw in
+            message.withUnsafeMutableBufferPointer { buffer in
+                kterm_km_zstd_decompress(
+                    raw.baseAddress,
+                    raw.count,
+                    &output,
+                    &outputSize,
+                    buffer.baseAddress,
+                    buffer.count
+                )
+            }
+        }
+        if result != 0 {
+            let text = String(cString: message)
+            throw KmDebError.message("could not decompress zstd data: \(text.isEmpty ? "unknown error" : text)")
+        }
+        guard let pointer = output else {
+            throw KmDebError.message("could not decompress zstd data")
+        }
+        defer { kterm_km_free(pointer) }
+        return Data(bytes: pointer, count: outputSize)
     }
 
     private static func archiveError(_ archive: OpaquePointer) -> String {

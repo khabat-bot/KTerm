@@ -63,6 +63,20 @@ echo "==> Compiling tcc shim"
   -c "$ROOT/app/KTerm/tcc_shim.c" \
   -o "$OBJ/tcc_shim.o"
 
+echo "==> Compiling bundled zstd decoder"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -c "$ROOT/app/KTerm/zstddeclib.c" \
+  -o "$OBJ/zstddeclib.o"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -c "$ROOT/app/KTerm/km_zstd.c" \
+  -o "$OBJ/km_zstd.o"
+
 echo "==> Compiling Swift app"
 "$SWIFTC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -88,6 +102,8 @@ echo "==> Compiling Swift app"
   "$OBJ/crash_guard.o" \
   "$OBJ/signer_shim.o" \
   "$OBJ/tcc_shim.o" \
+  "$OBJ/zstddeclib.o" \
+  "$OBJ/km_zstd.o" \
   "$ZSIGN_OUT/libzsign.a" \
   "$ZSIGN_OUT/openssl/lib/libcrypto.a" \
   "$TCC_OUT/libtcc.a" \
