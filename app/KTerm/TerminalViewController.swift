@@ -261,9 +261,9 @@ private final class TerminalAnsiRenderer {
             }
             let value = scalar.value
             if value >= 0x40 && value <= 0x7E {
-                let final = text[scan]
+                let finalByte = text[scan]
                 let end = text.index(after: scan)
-                if final == "m" {
+                if finalByte == "m" {
                     return (end, String(text[start..<scan]))
                 }
                 return (end, nil)
@@ -1116,12 +1116,22 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func pointIsNearSelection(_ point: CGPoint) -> Bool {
         guard let selectedRange = textView.selectedTextRange else { return false }
-        for selectionRect in textView.selectionRects(for: selectedRange) where !selectionRect.rect.isNull && !selectionRect.rect.isInfinite {
-            if selectionRect.rect.insetBy(dx: -28, dy: -28).contains(point) {
-                return true
-            }
+        let rects = textView.selectionRects(for: selectedRange)
+            .map { $0.rect }
+            .filter { !$0.isNull && !$0.isInfinite && $0.width > 0.5 && $0.height > 0.5 }
+        guard let first = rects.min(by: { $0.minY < $1.minY }),
+              let last = rects.max(by: { $0.maxY < $1.maxY }) else {
+            return false
         }
-        return false
+        let radiusSquared: CGFloat = 34 * 34
+        let start = CGPoint(x: first.minX, y: first.maxY)
+        let end = CGPoint(x: last.maxX, y: last.maxY)
+        let startDX = point.x - start.x
+        let startDY = point.y - start.y
+        if startDX * startDX + startDY * startDY <= radiusSquared { return true }
+        let endDX = point.x - end.x
+        let endDY = point.y - end.y
+        return endDX * endDX + endDY * endDY <= radiusSquared
     }
 
     func gestureRecognizer(
