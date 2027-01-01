@@ -411,6 +411,8 @@ final class ConsoleModel {
             outputClear()
         case "run":
             runCommand(tokens: rest)
+        case "edit", "nano":
+            editCommand(tokens: rest)
         case "cc":
             ccCommand(tokens: rest)
         case "cert":
@@ -541,7 +543,7 @@ final class ConsoleModel {
           cd [folder]   go to a folder (use .. for parent; no name goes to Documents)
           ls [-a] [folder]
                         list files (folders end with /; -a shows hidden files)
-          cat <file>... print file contents
+          cat [file]... print file contents
           echo <text>   print text; echo text > file writes to a file
           mkdir [-p] <folder>...
                         make folders (-p also makes parent folders)
@@ -552,6 +554,29 @@ final class ConsoleModel {
                         move or rename a file or folder
           rm [-r] <path>...
                         remove files; -r removes folders
+          head [-n N] [file]
+                        print the first N lines (default 10)
+          tail [-n N] [file]
+                        print the last N lines (default 10)
+          wc [-l] [-w] [-c] [file]
+                        count lines, words, and bytes (no options: all three)
+          grep [-i] [-n] [-v] <text> [file]
+                        search fixed text; -i ignores case, -n shows line numbers,
+                        -v shows lines that do not match
+          find <folder> -name <pattern>
+                        find files by name; * and ? work in the pattern
+          du [-h] [folder]
+                        show the size of a folder (default: current folder)
+          df            show free space in Documents
+          date          show the current date and time
+          uname [-a]    show system information
+          whoami        show the current user name
+          env           show environment variables
+          which <command>...
+                        say if a command is a built-in
+          history       show the command history
+          edit <file>   open the text editor (nano <file> also works)
+                        Save: Save key or Ctrl-S. Quit: Ctrl-X or Esc.
           ping <host> [port]
                         TCP connection check (not ICMP); 4 tries on port 443 or [port]
           nslookup <host>
@@ -570,14 +595,22 @@ final class ConsoleModel {
         Files stay inside Documents. Put quotes around names with spaces,
         for example: cat "my file.txt"
 
+        Pipes and redirects work between KTerm built-ins only:
+          ls | grep txt
+          cat file.txt | head -n 5
+          echo hello > out.txt
+          echo more >> out.txt
+        They do not work inside a compiled program's output. cc, run, cert, ping,
+        nslookup, host, help, clear, and edit cannot be used in a pipe.
+
         While ping runs, type stop or press Ctrl-C to stop it.
         ping uses a TCP connection check, not ICMP, because a normal iOS app
         cannot send ICMP packets.
 
         For cc, the C file must be inside Documents and define:
           int \(entrySymbolName)(int argc, char **argv)
-        The app has no system headers. Bundled tcc headers are in tcc/include;
-        cc also provides small stdio.h, string.h, and stdlib.h headers.
+        The app has bundled tcc headers in tcc/include, including stdio.h,
+        string.h, stdlib.h, math.h, and sys/stat.h.
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
         The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
@@ -605,6 +638,55 @@ final class ConsoleModel {
             return
         }
         startRun(name: names[0])
+    }
+
+    private func editCommand(tokens: [Shell.Token]) {
+        var names: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                names.append(word)
+            case .redirect(_):
+                emitLine("edit: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if names.count != 1 || names[0].isEmpty {
+            emitLine("Usage: edit <file>   (or nano <file>)")
+            return
+        }
+        let raw = names[0]
+        guard let url = resolveCCPath(raw) else {
+            emitLine("edit: path is outside Documents: \(raw)")
+            return
+        }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            emitLine("edit: not a file: \(raw)")
+            return
+        }
+        let parent = url.deletingLastPathComponent()
+        var parentIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: parent.path, isDirectory: &parentIsDir), parentIsDir.boolValue else {
+            emitLine("edit: folder not found: \(parent.lastPathComponent)")
+            return
+        }
+        var initial = ""
+        if fm.fileExists(atPath: url.path) {
+            do {
+                let data = try Data(contentsOf: url)
+                initial = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            } catch {
+                emitLine("edit: could not read \(raw): \(error.localizedDescription)")
+                return
+            }
+        }
+        EditorViewController.present(fileURL: url, initialText: initial) { [weak self] message in
+            if let message = message, !message.isEmpty {
+                self?.emitLine(message)
+            }
+        }
     }
 
     private func handleCert(tokens: [Shell.Token]) {
