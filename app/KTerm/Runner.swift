@@ -1,0 +1,1495 @@
+import Foundation
+import Darwin
+
+enum TerminalOutputStyle {
+    case normal
+    case error
+    case promptEcho
+}
+
+// csops is a libsystem kernel call. It is not in the public headers.
+// CS_OPS_STATUS = 0
+@_silgen_name("csops")
+private func csops(_ pid: Int32, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
+
+@_silgen_name("kterm_run_guarded")
+private func kterm_run_guarded(
+    _ entry: @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32,
+    _ argc: Int32,
+    _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outSignal: UnsafeMutablePointer<Int32>?
+) -> Int32
+
+private typealias EntryFunction = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+
+@_silgen_name("kterm_interrupt_program")
+private func kterm_interrupt_program()
+
+@_silgen_name("kterm_clear_pending_interrupt")
+private func kterm_clear_pending_interrupt()
+
+private let entrySymbolName = "kterm_main"
+
+private let codeSignatureGetTaskAllow: UInt32 = 0x00000004
+private let codeSignatureDebugged: UInt32 = 0x10000000
+
+private struct RuntimeFlags {
+    let getTaskAllow: Bool
+    let debugged: Bool
+    let raw: UInt32
+}
+
+private func readRuntimeFlags() -> RuntimeFlags {
+    var flags: UInt32 = 0
+    let result = csops(getpid(), 0, &flags, MemoryLayout<UInt32>.size)
+    if result != 0 {
+        return RuntimeFlags(getTaskAllow: false, debugged: false, raw: 0)
+    }
+    return RuntimeFlags(
+        getTaskAllow: (flags & codeSignatureGetTaskAllow) != 0,
+        debugged: (flags & codeSignatureDebugged) != 0,
+        raw: flags
+    )
+}
+
+private func describeFlags(_ flags: RuntimeFlags) -> String {
+    let jit = flags.debugged ? "ON" : "OFF"
+    let gta = flags.getTaskAllow ? "ON" : "OFF"
+    return "JIT/debugger flag (CS_DEBUGGED): \(jit), get-task-allow flag: \(gta). These flags do not change the code signature check."
+}
+
+private func signalName(_ sig: Int32) -> String {
+    switch sig {
+    case SIGSEGV: return "SIGSEGV, bad memory access"
+    case SIGBUS: return "SIGBUS, bad memory access"
+    case SIGILL: return "SIGILL, illegal instruction"
+    case SIGFPE: return "SIGFPE, arithmetic error"
+    case SIGABRT: return "SIGABRT, abort"
+    case SIGTRAP: return "SIGTRAP, trap"
+    default: return "signal \(sig)"
+    }
+}
+
+private final class Session {
+    private let lock = NSLock()
+    private var stdinFd: Int32
+    private let stdoutFd: Int32
+    let drained = DispatchSemaphore(value: 0)
+
+    init(stdinWrite: Int32, stdoutRead: Int32) {
+        self.stdinFd = stdinWrite
+        self.stdoutFd = stdoutRead
+    }
+
+    func writeStdin(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard stdinFd >= 0 else { return }
+        let bytes = Array(text.utf8)
+        _ = bytes.withUnsafeBytes { raw in
+            write(stdinFd, raw.baseAddress, raw.count)
+        }
+    }
+
+    func closeStdinIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        if stdinFd >= 0 {
+            close(stdinFd)
+            stdinFd = -1
+        }
+    }
+
+    func startReader(onText: @escaping (String) -> Void) {
+        Thread.detachNewThread { [self] in
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = read(stdoutFd, &buffer, buffer.count)
+                if count > 0 {
+                    let text = String(decoding: buffer[0..<count], as: UTF8.self)
+                    DispatchQueue.main.async {
+                        onText(text)
+                    }
+                } else if count < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            close(stdoutFd)
+            drained.signal()
+        }
+    }
+}
+
+private final class StopFlag {
+    private let lock = NSLock()
+    private var stopped = false
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+}
+
+private enum ConnectResult {
+    case success(milliseconds: Double)
+    case failed(milliseconds: Double, message: String)
+    case cancelled
+}
+
+private func monotonicMilliseconds() -> Double {
+    Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
+}
+
+private func formatMilliseconds(_ value: Double) -> String {
+    String(format: "%.1f", value)
+}
+
+private func networkErrorText(_ code: Int32) -> String {
+    if let text = strerror(code) {
+        return String(cString: text)
+    }
+    return "error \(code)"
+}
+
+private func gaiErrorText(_ code: Int32) -> String {
+    if let text = gai_strerror(code) {
+        return String(cString: text)
+    }
+    return "error \(code)"
+}
+
+private func resolveHostAddresses(_ host: String) -> (addresses: [String], error: String?) {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var result: UnsafeMutablePointer<addrinfo>?
+    let status = getaddrinfo(host, nil, &hints, &result)
+    guard status == 0, let head = result else {
+        return ([], gaiErrorText(status))
+    }
+    defer { freeaddrinfo(head) }
+
+    var ipv4: [String] = []
+    var ipv6: [String] = []
+    var cursor: UnsafeMutablePointer<addrinfo>? = head
+    while let info = cursor {
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let code = getnameinfo(
+            info.pointee.ai_addr,
+            info.pointee.ai_addrlen,
+            &buffer,
+            socklen_t(buffer.count),
+            nil,
+            0,
+            NI_NUMERICHOST
+        )
+        if code == 0 {
+            let address = String(cString: buffer)
+            if info.pointee.ai_family == AF_INET {
+                if !ipv4.contains(address) { ipv4.append(address) }
+            } else if info.pointee.ai_family == AF_INET6 {
+                if !ipv6.contains(address) { ipv6.append(address) }
+            }
+        }
+        cursor = info.pointee.ai_next
+    }
+    if ipv4.isEmpty && ipv6.isEmpty {
+        return ([], "no IP address found")
+    }
+    return (ipv4 + ipv6, nil)
+}
+
+private func connectOnce(
+    info: UnsafeMutablePointer<addrinfo>,
+    timeoutMilliseconds: Int,
+    stop: StopFlag
+) -> ConnectResult {
+    let start = monotonicMilliseconds()
+    let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+    guard fd >= 0 else {
+        return .failed(milliseconds: 0, message: networkErrorText(errno))
+    }
+    defer { close(fd) }
+
+    let currentFlags = fcntl(fd, F_GETFL, 0)
+    guard currentFlags >= 0 else {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+    }
+    guard fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK) >= 0 else {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+    }
+
+    let result = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
+    if result == 0 {
+        return .success(milliseconds: monotonicMilliseconds() - start)
+    }
+    let connectError = errno
+    if connectError != EINPROGRESS {
+        return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(connectError))
+    }
+
+    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+    var remaining = timeoutMilliseconds
+    while remaining > 0 {
+        if stop.isStopped {
+            return .cancelled
+        }
+        let slice = min(remaining, 100)
+        let pollResult = poll(&descriptor, 1, Int32(slice))
+        if pollResult > 0 {
+            var socketError: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length) != 0 {
+                return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+            }
+            if socketError == 0 {
+                return .success(milliseconds: monotonicMilliseconds() - start)
+            }
+            return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(socketError))
+        } else if pollResult == 0 {
+            remaining -= slice
+        } else {
+            if errno == EINTR {
+                continue
+            }
+            return .failed(milliseconds: monotonicMilliseconds() - start, message: networkErrorText(errno))
+        }
+    }
+    return .failed(milliseconds: monotonicMilliseconds() - start, message: "timed out")
+}
+
+private func attemptConnect(
+    addresses: UnsafeMutablePointer<addrinfo>,
+    timeoutMilliseconds: Int,
+    stop: StopFlag
+) -> ConnectResult {
+    var cursor: UnsafeMutablePointer<addrinfo>? = addresses
+    var lastMilliseconds = 0.0
+    var lastMessage = "connection failed"
+    while let info = cursor {
+        if stop.isStopped {
+            return .cancelled
+        }
+        let result = connectOnce(info: info, timeoutMilliseconds: timeoutMilliseconds, stop: stop)
+        switch result {
+        case .success(let milliseconds):
+            return .success(milliseconds: milliseconds)
+        case .failed(let milliseconds, let message):
+            lastMilliseconds = milliseconds
+            lastMessage = message
+        case .cancelled:
+            return .cancelled
+        }
+        cursor = info.pointee.ai_next
+    }
+    return .failed(milliseconds: lastMilliseconds, message: lastMessage)
+}
+
+private func sleepWhileNotStopped(seconds: Double, stop: StopFlag) {
+    let end = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000.0)
+    while !stop.isStopped {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= end {
+            break
+        }
+        let remainingMilliseconds = Double(end - now) / 1_000_000.0
+        Thread.sleep(forTimeInterval: min(remainingMilliseconds, 100.0) / 1000.0)
+    }
+}
+
+final class ConsoleModel {
+    var onAppend: ((String, TerminalOutputStyle) -> Void)?
+    var onClear: (() -> Void)?
+    var onRunningChange: ((Bool) -> Void)?
+    var onPromptChange: (() -> Void)?
+
+    private(set) var isRunning = false {
+        didSet { onPromptChange?() }
+    }
+    private let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private lazy var shell: Shell = {
+        let shell = Shell(documentsURL: self.documentsURL)
+        shell.onDirectoryChange = { [weak self] in
+            self?.onPromptChange?()
+        }
+        return shell
+    }()
+    private var session: Session?
+    private var pingStop: StopFlag?
+    private var ccStop: StopFlag?
+    private var runStarting = false
+    private var lookupGeneration = 0
+    private var lookupActive = false
+
+    var promptText: String {
+        if ccStop != nil { return "cc> " }
+        if pingStop != nil { return "ping> " }
+        return isRunning ? "> " : "user@kterm:\(shell.folderName)$ "
+    }
+
+    var placeholderText: String {
+        if ccStop != nil { return "compiling... press Ctrl-C to stop" }
+        if pingStop != nil { return "type stop to stop ping" }
+        return isRunning ? "input for program" : "type a command"
+    }
+
+    var isBusy: Bool {
+        isRunning || pingStop != nil || ccStop != nil
+    }
+
+    var isProgramRunning: Bool {
+        isRunning && pingStop == nil && session != nil
+    }
+
+    func start() {
+        let flags = readRuntimeFlags()
+        var text = "KTerm 0.2.0\n"
+        text += describeFlags(flags) + "\n\n"
+        text += "Type help for commands. The current folder is Documents.\n"
+        text += "Put compiled arm64 dylibs in Documents (Files app > On My iPhone > KTerm).\n\n"
+        emit(text)
+        onPromptChange?()
+    }
+
+    func submit(_ rawLine: String) {
+        if rawLine.contains("\u{3}") {
+            interrupt()
+            return
+        }
+        if ccStop != nil {
+            emitLine("[cc is compiling. Wait, or press Ctrl-C to stop.]")
+            return
+        }
+        if pingStop != nil {
+            handlePingInput(rawLine)
+            return
+        }
+        if isRunning {
+            guard let current = session else {
+                emitLine("[The program is still starting. Try again in a moment.]")
+                return
+            }
+            if rawLine == ":eof" {
+                current.closeStdinIfNeeded()
+                emitLine("[stdin closed]")
+                return
+            }
+            emitLine(promptText + rawLine, style: .promptEcho)
+            current.writeStdin(rawLine + "\n")
+            return
+        }
+
+        emitLine(promptText + rawLine, style: .promptEcho)
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let tokens: [Shell.Token]
+        do {
+            tokens = try Shell.tokenize(trimmed)
+        } catch let error as ShellError {
+            emitErrorLine(error.message)
+            return
+        } catch {
+            emitErrorLine("Could not read the command.")
+            return
+        }
+        guard let firstToken = tokens.first else { return }
+        guard case .word(let commandWord) = firstToken else {
+            emitErrorLine("Missing command. Type help for the command list.")
+            return
+        }
+        let command = commandWord.lowercased()
+        let rest = Array(tokens.dropFirst())
+
+        switch command {
+        case "help":
+            emitLine(helpText())
+        case "clear":
+            outputClear()
+        case "run":
+            runCommand(tokens: rest)
+        case "probe":
+            probeCommand(tokens: rest)
+        case "edit", "nano":
+            editCommand(tokens: rest)
+        case "curl", "wget":
+            curlCommand(name: command, tokens: rest)
+        case "cc":
+            ccCommand(tokens: rest)
+        case "cert":
+            handleCert(tokens: rest)
+        case "ping":
+            pingCommand(tokens: rest)
+        case "nslookup", "host":
+            lookupCommand(name: command, tokens: rest)
+        default:
+            let result = shell.runBuiltinResult(command: command, tokens: rest)
+            emit(result.output, style: result.isError ? .error : .normal)
+        }
+    }
+
+    // MARK: - Terminal control
+
+    func sendEscape() {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin("\u{1b}")
+    }
+
+    func sendControlByte(_ byte: UInt8) {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin(String(decoding: [byte], as: UTF8.self))
+    }
+
+    func showSystemLine(_ text: String) {
+        emitLine(text)
+    }
+
+    func interrupt() {
+        if let stop = ccStop {
+            if !stop.isStopped {
+                stop.stop()
+                emitLine("^C")
+                emitLine("[Stopping cc...]")
+            }
+            return
+        }
+        if pingStop != nil {
+            emitLine("^C")
+            stopPing()
+            return
+        }
+        if isRunning {
+            if session != nil || runStarting {
+                emitLine("^C")
+                kterm_interrupt_program()
+                return
+            }
+            emitLine("^C")
+            emitLine("[This step cannot stop now. Wait for it to finish.]")
+            return
+        }
+        if lookupActive {
+            lookupGeneration += 1
+            lookupActive = false
+            emitLine("^C")
+            emitLine("[Stopped lookup.]")
+            return
+        }
+        emitLine("^C")
+    }
+
+    func completionCandidates(for prefix: String) -> [String] {
+        let fm = FileManager.default
+        let docs = shell.documentsURL
+        var directory = shell.currentDirectory
+        var namePrefix = prefix
+        var directoryPrefix = ""
+        if let slash = prefix.lastIndex(of: "/") {
+            let dirPart = String(prefix[..<slash])
+            namePrefix = String(prefix[prefix.index(after: slash)...])
+            directoryPrefix = dirPart + "/"
+            if dirPart.isEmpty || dirPart == "~" {
+                directory = docs
+            } else if dirPart.hasPrefix("~/") {
+                let rest = String(dirPart.dropFirst(2))
+                directory = docs.appendingPathComponent(rest).standardizedFileURL
+            } else if dirPart.hasPrefix("/") {
+                let docsPath = docs.path
+                let standard = URL(fileURLWithPath: dirPart).standardizedFileURL.path
+                if standard == docsPath {
+                    directory = docs
+                } else if standard.hasPrefix(docsPath + "/") {
+                    directory = URL(fileURLWithPath: standard)
+                } else if dirPart.hasPrefix(docsPath) {
+                    return []
+                } else {
+                    let relative = String(dirPart.drop(while: { $0 == "/" }))
+                    directory = docs.appendingPathComponent(relative).standardizedFileURL
+                }
+            } else {
+                directory = shell.currentDirectory.appendingPathComponent(dirPart).standardizedFileURL
+            }
+            let docsPath = docs.path
+            guard directory.path == docsPath || directory.path.hasPrefix(docsPath + "/") else { return [] }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else { return [] }
+        }
+        let urls = (try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )) ?? []
+        var results: [String] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            if !namePrefix.hasPrefix(".") && name.hasPrefix(".") {
+                continue
+            }
+            if name.lowercased().hasPrefix(namePrefix.lowercased()) {
+                var isDir: ObjCBool = false
+                fm.fileExists(atPath: url.path, isDirectory: &isDir)
+                let suffix = isDir.boolValue ? "/" : ""
+                results.append(directoryPrefix + name + suffix)
+            }
+        }
+        return results.sorted()
+    }
+
+    // MARK: - Commands
+
+    private func helpText() -> String {
+        let flags = readRuntimeFlags()
+        let signer = ZSigner.shared
+        let certLine: String
+        if !signer.hasIdentity() {
+            certLine = "No signing certificate is imported. Type cert to see how to add one."
+        } else if let problem = signer.identityProblem() {
+            certLine = "Your imported signing certificate does not work for this install: \(problem) Type cert for details, or cert clear and cert import <file.p12> <password> with the certificate SideStore used to sign this install."
+        } else {
+            certLine = "Your signing certificate is imported. KTerm signs dylibs on this phone before it loads them."
+        }
+        return """
+        Commands:
+          help          show this list
+          clear         clear the screen
+          pwd           show the current folder path
+          cd [folder]   go to a folder (use .. for parent; no name goes to Documents)
+          ls [-a] [folder]
+                        list files (folders end with /; -a shows hidden files)
+          cat [file]... print file contents
+          echo <text>   print text; echo text > file writes to a file
+          mkdir [-p] <folder>...
+                        make folders (-p also makes parent folders)
+          touch <file>... create empty files
+          cp [-r] <source> <destination>
+                        copy a file or folder
+          mv <source> <destination>
+                        move or rename a file or folder
+          rm [-r] <path>...
+                        remove files; -r removes folders
+          head [-n N] [file]
+                        print the first N lines (default 10)
+          tail [-n N] [file]
+                        print the last N lines (default 10)
+          wc [-l] [-w] [-c] [file]
+                        count lines, words, and bytes (no options: all three)
+          grep [-i] [-n] [-v] <text> [file]
+                        search fixed text; -i ignores case, -n shows line numbers,
+                        -v shows lines that do not match
+          find <folder> -name <pattern>
+                        find files by name; * and ? work in the pattern
+          du [-h] [folder]
+                        show the size of a folder (default: current folder)
+          df            show free space in Documents
+          date          show the current date and time
+          uname [-a]    show system information
+          whoami        show the current user name
+          env           show environment variables
+          which <command>...
+                        say if a command is a built-in
+          history       show the command history
+          edit <file>   open the text editor (nano <file> also works)
+                        Save: Save key or Ctrl-S. Quit: Ctrl-X or Esc.
+          curl <url> [-o <name>]
+          wget <url> [-o <name>]
+                        download an https file into the current folder;
+                        -O or no -o uses the last part of the URL; --help shows usage
+          ping <host> [port]
+                        TCP connection check (not ICMP); 4 tries on port 443 or [port]
+          nslookup <host>
+                        look up the IP address of a host name
+          host <host>   same as nslookup
+          run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          probe         copy the bundled clang-built probe dylib here and run it with the same signer
+          cc <file.c> [-o name]
+                        compile a C file to a dylib in the current folder with the built-in
+                        tcc compiler (default name: source name + .dylib), then run it
+                        like run. Errors show file and line and leave no dylib.
+          cert          show the signing certificate status
+          cert import <file.p12> [password]
+                        import your Apple ID certificate into KTerm
+          cert clear    remove the imported certificate
+
+        Files stay inside Documents. Put quotes around names with spaces,
+        for example: cat "my file.txt"
+
+        Pipes and redirects work between KTerm built-ins only:
+          ls | grep txt
+          cat file.txt | head -n 5
+          echo hello > out.txt
+          echo more >> out.txt
+        They do not work inside a compiled program's output. cc, run, cert, ping,
+        nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
+
+        While ping runs, type stop or press Ctrl-C to stop it.
+        ping uses a TCP connection check, not ICMP, because a normal iOS app
+        cannot send ICMP packets.
+
+        For cc, the C file must be inside Documents and define:
+          int \(entrySymbolName)(int argc, char **argv)
+        The app has bundled tcc headers in tcc/include, including stdio.h,
+        string.h, stdlib.h, math.h, and sys/stat.h.
+
+        While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
+        The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
+        stdout and stderr are captured live. The exit code is shown when it ends.
+
+        \(certLine)
+
+        \(describeFlags(flags))
+        """
+    }
+
+    private func runCommand(tokens: [Shell.Token]) {
+        var names: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                names.append(word)
+            case .redirect(_):
+                emitErrorLine("run: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if names.count != 1 || names[0].isEmpty {
+            emitErrorLine("Usage: run <name>   (for example: run hello.dylib)")
+            return
+        }
+        startRun(name: names[0])
+    }
+
+    private func probeCommand(tokens: [Shell.Token]) {
+        for token in tokens {
+            if case .redirect(_) = token {
+                emitLine("probe: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if !tokens.isEmpty {
+            emitLine("Usage: probe")
+            return
+        }
+        let source = Bundle.main.bundlePath + "/kterm-probe.dylib"
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source) else {
+            emitLine("probe: the bundled probe dylib is missing from this app build.")
+            return
+        }
+        let destination = shell.currentDirectory.appendingPathComponent("kterm-probe.dylib")
+        try? fm.removeItem(at: destination)
+        do {
+            try fm.copyItem(atPath: source, toPath: destination.path)
+        } catch {
+            emitLine("probe: could not copy the probe dylib: \(error.localizedDescription)")
+            return
+        }
+        emitLine("[Testing the bundled clang-built probe dylib through the signer...]")
+        startRun(name: "kterm-probe.dylib")
+    }
+
+    private func editCommand(tokens: [Shell.Token]) {
+        var names: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                names.append(word)
+            case .redirect(_):
+                emitLine("edit: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if names.count != 1 || names[0].isEmpty {
+            emitLine("Usage: edit <file>   (or nano <file>)")
+            return
+        }
+        let raw = names[0]
+        guard let url = resolveCCPath(raw) else {
+            emitLine("edit: path is outside Documents: \(raw)")
+            return
+        }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            emitLine("edit: not a file: \(raw)")
+            return
+        }
+        let parent = url.deletingLastPathComponent()
+        var parentIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: parent.path, isDirectory: &parentIsDir), parentIsDir.boolValue else {
+            emitLine("edit: folder not found: \(parent.lastPathComponent)")
+            return
+        }
+        var initial = ""
+        if fm.fileExists(atPath: url.path) {
+            do {
+                let data = try Data(contentsOf: url)
+                initial = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            } catch {
+                emitLine("edit: could not read \(raw): \(error.localizedDescription)")
+                return
+            }
+        }
+        EditorViewController.present(fileURL: url, initialText: initial) { [weak self] message in
+            if let message = message, !message.isEmpty {
+                self?.emitLine(message)
+            }
+        }
+    }
+
+    private func curlCommand(name: String, tokens: [Shell.Token]) {
+        if tokens.contains(where: { token in
+            if case .word(let word) = token {
+                return word.hasPrefix("\u{1F}KTERM_PIPE")
+            }
+            return false
+        }) {
+            emitLine("\(name): pipes work only between KTerm built-ins.")
+            return
+        }
+        var args: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                args.append(word)
+            case .redirect(_):
+                emitLine("\(name): redirect (>) is not supported here.")
+                return
+            }
+        }
+        CurlDownloader.shared.run(command: name, arguments: args, directory: shell.currentDirectory) { [weak self] line in
+            self?.emitLine(line)
+        }
+    }
+
+    private func handleCert(tokens: [Shell.Token]) {
+        let signer = ZSigner.shared
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("cert: redirect (>) is not supported here.")
+                return
+            }
+        }
+        let sub = words.first?.lowercased() ?? ""
+
+        switch sub {
+        case "":
+            var lines = ["Signing certificate:"]
+            let imported = signer.hasIdentity()
+            lines.append("  Imported: \(imported ? "yes" : "no")")
+            lines.append("  App provisioning profile (embedded.mobileprovision): \(signer.hasEmbeddedProfile ? "present" : "missing")")
+            if imported {
+                if let problem = signer.identityProblem() {
+                    lines.append("  Works for this install: no")
+                    lines.append("  Problem: \(problem)")
+                    lines.append("  Fix: cert clear, then cert import <file.p12> <password> with the certificate SideStore used to sign this install.")
+                } else {
+                    lines.append("  Works for this install: yes")
+                }
+                lines.append("  Details: \(signer.identityInfo())")
+                lines.append("  Bundle id: \(Bundle.main.bundleIdentifier ?? "none")")
+            }
+            lines.append("")
+            lines.append(certHelpText())
+            emitLine(lines.joined(separator: "\n"))
+        case "clear":
+            signer.removeIdentity()
+            emitLine("Removed the signing certificate from KTerm.")
+        case "import":
+            if words.count < 2 {
+                emitLine("Usage: cert import <file.p12> [password]")
+                emitLine("Put the .p12 file in Documents first (Files app > On My iPhone > KTerm).")
+                return
+            }
+            let fileName = words[1]
+            let password = words.count > 2 ? words[2...].joined(separator: " ") : ""
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let url = docs.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                emitLine("File not found: \(fileName) in Documents. Type ls to see the files.")
+                return
+            }
+            isRunning = true
+            onRunningChange?(true)
+            emitLine("[Checking \(fileName)...]")
+            let help = certHelpText()
+            Thread.detachNewThread { [weak self] in
+                do {
+                    let data = try Data(contentsOf: url)
+                    try signer.importIdentity(p12Data: data, password: password)
+                    self?.emitLine("Certificate imported and saved in the KTerm keychain.")
+                    self?.emitLine("You can delete \(fileName) from Documents now. Then run a dylib: run hello.dylib")
+                } catch {
+                    self?.emitLine("Could not import the certificate: \(error.localizedDescription)")
+                    self?.emitLine("")
+                    self?.emitLine(help)
+                }
+                DispatchQueue.main.async {
+                    self?.isRunning = false
+                    self?.onRunningChange?(false)
+                }
+            }
+        default:
+            emitLine("Unknown cert command: \(sub). Type cert for help.")
+        }
+    }
+
+    private func certHelpText() -> String {
+        return """
+        Why a certificate is needed:
+        iOS loads a dylib from Documents only if the dylib is signed with a certificate
+        the device trusts for the app's team. Unsigned and ad-hoc signed dylibs are refused
+        even with JIT on.
+
+        How to import your certificate:
+          1. Get the .p12 file and password for the Apple ID certificate that SideStore used
+             to sign KTerm. On a Mac, export it from Keychain Access (My Certificates).
+             If you already have the .p12 you gave SideStore, use that one.
+             SideStore keeps its own copy inside its app data. KTerm cannot read it.
+          2. Copy the .p12 into Documents: Files app > On My iPhone > KTerm.
+          3. Type: cert import yourcert.p12 yourpassword
+             The password is shown on screen as you type it, so type clear after.
+          4. Run the dylib again. KTerm signs a copy on this phone and loads that copy.
+        """
+    }
+
+    // MARK: - Network
+
+    private func handlePingInput(_ rawLine: String) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawLine.contains("\u{3}") || trimmed.lowercased() == "stop" {
+            stopPing()
+        } else {
+            emitLine("Ping is running. Type stop or press Ctrl-C to stop ping.")
+        }
+    }
+
+    private func stopPing() {
+        guard let stop = pingStop, !stop.isStopped else { return }
+        stop.stop()
+        emitLine("[Stopping ping...]")
+    }
+
+    private func pingCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitErrorLine("ping: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if words.isEmpty || words.count > 2 {
+            emitErrorLine("Usage: ping <host> [port]   (port defaults to 443)")
+            emitLine("This sends TCP connections, not ICMP.")
+            return
+        }
+        let host = words[0]
+        var port = 443
+        if words.count == 2 {
+            guard let parsed = Int(words[1]), parsed >= 1, parsed <= 65535 else {
+                emitErrorLine("ping: bad port: \(words[1]). Use a number from 1 to 65535.")
+                return
+            }
+            port = parsed
+        }
+        startPing(host: host, port: port)
+    }
+
+    private func startPing(host: String, port: Int) {
+        if pingStop != nil {
+            emitLine("Ping is already running. Type stop or press Ctrl-C to stop it.")
+            return
+        }
+        let stop = StopFlag()
+        pingStop = stop
+        isRunning = true
+        onRunningChange?(true)
+        emitLine("TCP ping to \(host) on port \(port) (not ICMP: this app can only open a TCP connection).")
+        emitLine("4 tries, 1 second apart. Type stop or press Ctrl-C to stop.")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runPing(host: host, port: port, stop: stop)
+        }
+    }
+
+    private func runPing(host: String, port: Int, stop: StopFlag) {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &result)
+        guard status == 0, let addresses = result else {
+            emitErrorLine("ping: cannot resolve \(host): \(gaiErrorText(status))")
+            finishPing(stop: stop)
+            return
+        }
+        defer { freeaddrinfo(addresses) }
+
+        let tryCount = 4
+        let timeoutMilliseconds = 3000
+        var sent = 0
+        var connected = 0
+        var times: [Double] = []
+
+        for attempt in 1...tryCount {
+            if stop.isStopped { break }
+            let outcome = attemptConnect(addresses: addresses, timeoutMilliseconds: timeoutMilliseconds, stop: stop)
+            switch outcome {
+            case .cancelled:
+                break
+            case .success(let milliseconds):
+                sent += 1
+                connected += 1
+                times.append(milliseconds)
+                emitLine("try \(attempt): \(host) port \(port) TCP connected in \(formatMilliseconds(milliseconds)) ms")
+            case .failed(let milliseconds, let message):
+                sent += 1
+                emitLine("try \(attempt): \(host) port \(port) TCP failed (\(message)) in \(formatMilliseconds(milliseconds)) ms")
+            }
+            if stop.isStopped { break }
+            if attempt < tryCount {
+                sleepWhileNotStopped(seconds: 1.0, stop: stop)
+            }
+        }
+
+        let lost = sent - connected
+        let lossPercent = sent > 0 ? Int((Double(lost) / Double(sent) * 100.0).rounded()) : 0
+        emitLine("")
+        emitLine("--- \(host) TCP check on port \(port) (not ICMP) ---")
+        if sent == 0 {
+            emitLine("No tries finished.")
+        } else {
+            emitLine("\(sent) tries, \(connected) connected, \(lost) failed, \(lossPercent)% loss")
+            if !times.isEmpty, let minTime = times.min(), let maxTime = times.max() {
+                let average = times.reduce(0.0, +) / Double(times.count)
+                emitLine("time: min \(formatMilliseconds(minTime)) ms, avg \(formatMilliseconds(average)) ms, max \(formatMilliseconds(maxTime)) ms")
+            }
+        }
+        if stop.isStopped {
+            emitLine("Stopped by user.")
+        }
+        finishPing(stop: stop)
+    }
+
+    private func finishPing(stop: StopFlag) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.pingStop === stop else { return }
+            self.pingStop = nil
+            self.isRunning = false
+            self.onRunningChange?(false)
+        }
+    }
+
+    private func lookupCommand(name: String, tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitErrorLine("\(name): redirect (>) is not supported here.")
+                return
+            }
+        }
+        guard words.count == 1, !words[0].isEmpty else {
+            emitErrorLine("Usage: \(name) <host>")
+            return
+        }
+        let host = words[0]
+        lookupGeneration += 1
+        let generation = lookupGeneration
+        lookupActive = true
+        emitLine("[Looking up \(host)...]")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lookup = resolveHostAddresses(host)
+            var output = ""
+            let style: TerminalOutputStyle
+            if let error = lookup.error {
+                output = "\(name): cannot resolve \(host): \(error)\n"
+                style = .error
+            } else {
+                output = "Name: \(host)\n"
+                for address in lookup.addresses {
+                    output += "Address: \(address)\n"
+                }
+                style = .normal
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, generation == self.lookupGeneration else { return }
+                self.lookupActive = false
+                self.emit(output, style: style)
+            }
+        }
+    }
+
+    // MARK: - Compile
+
+    // Resolve a typed path inside Documents (same rules as Shell), without changing Shell.
+    private func resolveCCPath(_ raw: String) -> URL? {
+        if raw.isEmpty { return nil }
+        let docs = shell.documentsURL
+        let docsPath = docs.path
+        var components: [String] = []
+        if raw == "/" || raw == "~" {
+            components = []
+        } else if raw.hasPrefix("~/") {
+            components = String(raw.dropFirst(2)).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        } else if raw.hasPrefix("/") {
+            let standardPath = URL(fileURLWithPath: raw).standardizedFileURL.path
+            if standardPath == docsPath {
+                components = []
+            } else if standardPath.hasPrefix(docsPath + "/") {
+                components = String(standardPath.dropFirst(docsPath.count + 1)).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            } else if raw.hasPrefix(docsPath) {
+                return nil
+            } else {
+                components = String(raw.drop(while: { $0 == "/" })).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            }
+        } else {
+            let currentPath = shell.currentDirectory.path
+            if currentPath.hasPrefix(docsPath + "/") {
+                let relative = String(currentPath.dropFirst(docsPath.count + 1))
+                components = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            }
+            components.append(contentsOf: raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init))
+        }
+        var stack: [String] = []
+        for component in components {
+            if component.isEmpty || component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(component)
+        }
+        var url = docs
+        for component in stack {
+            url.appendPathComponent(component)
+        }
+        url = url.standardizedFileURL
+        let docsRealPath = docs.resolvingSymlinksInPath().standardizedFileURL.path
+        var checkURL = url
+        while checkURL.path != docsPath && checkURL.path.hasPrefix(docsPath + "/") && !FileManager.default.fileExists(atPath: checkURL.path) {
+            checkURL.deleteLastPathComponent()
+        }
+        let realCheck = checkURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard realCheck == docsRealPath || realCheck.hasPrefix(docsRealPath + "/") else { return nil }
+        return url
+    }
+
+    private func ccCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("cc: redirect (>) is not supported here.")
+                return
+            }
+        }
+
+        var sourceName: String?
+        var outputName: String?
+        var index = 0
+        while index < words.count {
+            let word = words[index]
+            if word == "-o" {
+                guard index + 1 < words.count else {
+                    emitLine("Usage: cc <file.c> [-o name]")
+                    return
+                }
+                if outputName != nil {
+                    emitLine("cc: more than one -o option.")
+                    return
+                }
+                outputName = words[index + 1]
+                index += 2
+            } else if word.hasPrefix("-") && word.count > 1 {
+                emitLine("cc: unknown option: \(word)")
+                emitLine("Usage: cc <file.c> [-o name]")
+                return
+            } else if sourceName == nil {
+                sourceName = word
+                index += 1
+            } else {
+                emitLine("cc: only one source file is supported.")
+                emitLine("Usage: cc <file.c> [-o name]")
+                return
+            }
+        }
+
+        guard let source = sourceName, !source.isEmpty else {
+            emitLine("Usage: cc <file.c> [-o name]")
+            return
+        }
+        guard ccStop == nil else {
+            emitLine("cc is already compiling.")
+            return
+        }
+        guard let sourceURL = resolveCCPath(source) else {
+            emitLine("cc: path is outside Documents: \(source)")
+            return
+        }
+        let fm = FileManager.default
+        var isSourceDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isSourceDir), !isSourceDir.boolValue else {
+            emitLine("cc: file not found: \(source)")
+            return
+        }
+
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        var chosenName = outputName ?? (baseName + ".dylib")
+        if chosenName.isEmpty || chosenName == "." || chosenName == ".." || chosenName.contains("/") {
+            emitLine("cc: output name must be a file name in the current folder, without /: \(chosenName)")
+            return
+        }
+        if !chosenName.hasSuffix(".dylib") {
+            chosenName += ".dylib"
+        }
+        guard let outputURL = resolveCCPath(chosenName) else {
+            emitLine("cc: path is outside Documents: \(chosenName)")
+            return
+        }
+        if outputURL.path == sourceURL.path {
+            emitLine("cc: output file must be different from the source file.")
+            return
+        }
+        var isOutputDir: ObjCBool = false
+        if fm.fileExists(atPath: outputURL.path, isDirectory: &isOutputDir), isOutputDir.boolValue {
+            emitLine("cc: output path is a folder: \(chosenName)")
+            return
+        }
+
+        let sourcePath = sourceURL.path
+        let outputPath = outputURL.path
+        let stop = StopFlag()
+        ccStop = stop
+        onPromptChange?()
+        emitLine("cc: compiling \(source) -> \(chosenName)...")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = TccCompiler.compile(sourcePath: sourcePath, outputPath: outputPath)
+            DispatchQueue.main.async {
+                guard let self = self, self.ccStop === stop else { return }
+                self.finishCompile(result: result, outputPath: outputPath, chosenName: chosenName, stopped: stop.isStopped)
+            }
+        }
+    }
+
+    private func finishCompile(result: TccCompiler.Result, outputPath: String, chosenName: String, stopped: Bool) {
+        ccStop = nil
+        onPromptChange?()
+        if stopped {
+            if FileManager.default.fileExists(atPath: outputPath) {
+                try? FileManager.default.removeItem(atPath: outputPath)
+            }
+            emitLine("[cc stopped]")
+            return
+        }
+        if !result.message.isEmpty {
+            emit(result.message)
+            if !result.message.hasSuffix("\n") {
+                emit("\n")
+            }
+        }
+        if !result.ok {
+            emitLine("cc: compile failed. No dylib was produced.")
+            return
+        }
+        emitLine("cc: built \(chosenName)")
+        startRun(name: chosenName)
+    }
+
+    // MARK: - Run
+
+    private func startRun(name: String) {
+        let fileName = name.hasSuffix(".dylib") ? name : name + ".dylib"
+        let url = shell.currentDirectory.appendingPathComponent(fileName)
+
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            emitLine("File not found: \(fileName) in \(shell.folderName).")
+            emitLine("Put it in the Files app under On My iPhone > KTerm, or type ls to see the files there.")
+            return
+        }
+
+        runStarting = true
+        isRunning = true
+        session = nil
+        onRunningChange?(true)
+        let path = url.path
+
+        Thread.detachNewThread { [weak self] in
+            self?.runOnBackground(originalPath: path, fileName: fileName)
+        }
+    }
+
+    private func runOnBackground(originalPath: String, fileName: String) {
+        var loadPath = originalPath
+        var signingFailure: String?
+
+        let signer = ZSigner.shared
+        if signer.hasIdentity() {
+            emitLine("[Signing \(fileName) with your certificate...]")
+            do {
+                let signedURL = try signer.sign(
+                    inputURL: URL(fileURLWithPath: originalPath),
+                    fileName: fileName,
+                    identifier: Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+                )
+                loadPath = signedURL.path
+                emitLine("[Signed. Loading the signed copy.]")
+            } catch {
+                signingFailure = error.localizedDescription
+                emitLine("[Could not sign \(fileName): \(signingFailure ?? "unknown error")]")
+                emitLine("[Trying the original file.]")
+            }
+        }
+
+        guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_LOCAL) else {
+            let message = dlerrorText()
+            DispatchQueue.main.async {
+                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message, signingFailure: signingFailure))
+                self.finishRun()
+            }
+            return
+        }
+
+        guard let symbol = dlsym(handle, entrySymbolName) else {
+            let message = dlerrorText()
+            dlclose(handle)
+            DispatchQueue.main.async {
+                self.appendLine("dlopen loaded \(fileName), but the entry symbol \(entrySymbolName) was not found.")
+                self.appendLine("System error: \(message)")
+                self.appendLine("")
+                self.appendLine("Export the function with C linkage like this:")
+                self.appendLine("  __attribute__((visibility(\"default\"))) int \(entrySymbolName)(int argc, char **argv)")
+                self.appendLine("Then rebuild the dylib and copy it to Documents again.")
+                self.finishRun()
+            }
+            return
+        }
+
+        let entry = unsafeBitCast(symbol, to: EntryFunction.self)
+
+        guard let stdinPipe = makePipe(), let outPipe = makePipe() else {
+            let err = errno
+            dlclose(handle)
+            DispatchQueue.main.async {
+                self.appendLine("Could not create pipes for the program (errno \(err)).")
+                self.finishRun()
+            }
+            return
+        }
+
+        fflush(stdout)
+        fflush(stderr)
+
+        let savedIn = dup(0)
+        let savedOut = dup(1)
+        let savedErr = dup(2)
+
+        func restoreFileDescriptors() {
+            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
+            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
+            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        }
+
+        guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
+            restoreFileDescriptors()
+            close(stdinPipe.read)
+            close(stdinPipe.write)
+            close(outPipe.read)
+            close(outPipe.write)
+            dlclose(handle)
+            DispatchQueue.main.async {
+                self.appendLine("Could not save the console file descriptors.")
+                self.finishRun()
+            }
+            return
+        }
+
+        dup2(stdinPipe.read, 0)
+        close(stdinPipe.read)
+        dup2(outPipe.write, 1)
+        dup2(outPipe.write, 2)
+        close(outPipe.write)
+        setvbuf(stdout, nil, _IONBF, 0)
+        setvbuf(stderr, nil, _IONBF, 0)
+
+        let current = Session(stdinWrite: stdinPipe.write, stdoutRead: outPipe.read)
+
+        DispatchQueue.main.sync {
+            self.session = current
+            self.appendLine("dlopen loaded \(fileName).")
+            self.appendLine("Calling entry symbol: \(entrySymbolName)")
+        }
+
+        current.startReader { [weak self] text in
+            self?.appendOutput(text)
+        }
+
+        let args = ["kterm", fileName]
+        var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cArgs.append(nil)
+
+        var crashSignal: Int32 = 0
+        let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+
+        for pointer in cArgs {
+            if let pointer = pointer {
+                free(pointer)
+            }
+        }
+
+        if crashSignal == 0 {
+            fflush(stdout)
+            fflush(stderr)
+        }
+
+        restoreFileDescriptors()
+        current.closeStdinIfNeeded()
+        _ = current.drained.wait(timeout: .now() + 2.0)
+        dlclose(handle)
+
+        DispatchQueue.main.async {
+            self.appendLine("")
+            if crashSignal == SIGINT {
+                self.appendLine("[Program stopped by Ctrl-C]")
+            } else if crashSignal != 0 {
+                self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
+            } else {
+                self.appendLine("[Program exited with code \(returnCode)]")
+            }
+            self.finishRun()
+        }
+    }
+
+    private func finishRun() {
+        kterm_clear_pending_interrupt()
+        runStarting = false
+        session?.closeStdinIfNeeded()
+        session = nil
+        isRunning = false
+        onRunningChange?(false)
+    }
+
+    private func dlerrorText() -> String {
+        if let raw = dlerror() {
+            return String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "unknown error"
+    }
+
+    private func looksLikeSignatureError(_ error: String) -> Bool {
+        let lower = error.lowercased()
+        return lower.contains("signature") || lower.contains("cdhash") || lower.contains("code sign")
+    }
+
+    private func dlopenFailureMessage(fileName: String, error: String, signingFailure: String?) -> String {
+        let flags = readRuntimeFlags()
+        var lines: [String] = []
+        lines.append("Could not load \(fileName).")
+        lines.append("System error: \(error)")
+        lines.append("")
+
+        if let signingFailure = signingFailure {
+            lines.append("KTerm tried to sign the dylib on this phone, but signing failed:")
+            lines.append(signingFailure)
+            lines.append("")
+            lines.append("Check that the imported certificate is the Apple ID certificate that SideStore used to sign KTerm, and that the password is correct.")
+            lines.append("Import it again: cert import <file.p12> <password>")
+            lines.append("Or remove it with: cert clear")
+        } else if looksLikeSignatureError(error) {
+            if ZSigner.shared.hasIdentity() {
+                lines.append("iOS refused the code signature on the dylib.")
+                lines.append("KTerm signed the copy with your imported certificate, but iOS still refused it.")
+                lines.append("Signing may not have completed, or the certificate does not match this install of KTerm.")
+                lines.append("Import the certificate again: cert clear, then cert import <file.p12> <password>.")
+                lines.append("Signing identity: \(ZSigner.shared.identityInfo())")
+                lines.append("Bundle id: \(Bundle.main.bundleIdentifier ?? "none")")
+            } else {
+                lines.append("What this means: iOS refused the code signature on the dylib.")
+                lines.append("An unsigned or ad-hoc signed dylib will not load, even with JIT or a debugger on.")
+                lines.append("The file must be signed with the Apple ID certificate that SideStore used to sign KTerm.")
+                lines.append("")
+                lines.append("KTerm does not have your signing certificate yet.")
+                lines.append("Do this:")
+                lines.append("  1. Get the .p12 file and password for that certificate. On a Mac, export it from")
+                lines.append("     Keychain Access (My Certificates). Or use the .p12 you gave SideStore.")
+                lines.append("     SideStore keeps its own copy in its app data. KTerm cannot read it.")
+                lines.append("  2. Copy the .p12 into Documents: Files app > On My iPhone > KTerm.")
+                lines.append("  3. Type: cert import <file.p12> <password>")
+                lines.append("  4. Run the dylib again. KTerm signs a copy on this phone and loads it.")
+            }
+        } else {
+            lines.append("Check that the file is an arm64 iOS dylib built for this phone.")
+            lines.append("A dylib built for a Mac, the simulator, or another CPU cannot load.")
+            lines.append("If the file name is wrong, type ls to see the files in Documents.")
+        }
+
+        lines.append("")
+        lines.append(describeFlags(flags))
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - Output
+
+    private func emit(_ text: String, style: TerminalOutputStyle = .normal) {
+        if Thread.isMainThread {
+            onAppend?(text, style)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onAppend?(text, style)
+            }
+        }
+    }
+
+    private func emitLine(_ text: String, style: TerminalOutputStyle = .normal) {
+        emit(text + "\n", style: style)
+    }
+
+    private func emitErrorLine(_ text: String) {
+        emit(text + "\n", style: .error)
+    }
+
+    // Background threads can call this; it hops to the main thread.
+    private func appendOutput(_ text: String) {
+        emit(text)
+    }
+
+    private func appendLine(_ text: String) {
+        emit(text + "\n")
+    }
+
+    private func outputClear() {
+        if Thread.isMainThread {
+            onClear?()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.onClear?()
+            }
+        }
+    }
+}
+
+private func makePipe() -> (read: Int32, write: Int32)? {
+    var fds: [Int32] = [-1, -1]
+    guard pipe(&fds) == 0 else { return nil }
+    return (read: fds[0], write: fds[1])
+}

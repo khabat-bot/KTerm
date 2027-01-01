@@ -1,0 +1,231 @@
+name: Build KTerm
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: kterm-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPA and sample dylib
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and iOS SDK versions
+        run: |
+          xcodebuild -version
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "SDK path: $(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Cache zsign and OpenSSL for iOS
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-cache/zsign/ios
+            .build-cache/zsign/BUILD.txt
+          key: kterm-zsign-${{ runner.os }}-${{ hashFiles('scripts/zsign.patch', 'scripts/build_zsign.sh') }}
+          restore-keys: |
+            kterm-zsign-${{ runner.os }}-
+
+      - name: Cache tinycc for iOS
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-cache/tcc/ios
+            .build-cache/tcc/host
+          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch', 'app/KTerm/tcc_include/*.h', 'app/KTerm/tcc_include/sys/*.h') }}
+          restore-keys: |
+            kterm-tcc-${{ runner.os }}-
+
+      - name: Cache Swift module cache
+        uses: actions/cache@v4
+        with:
+          path: .build-cache/module-cache
+          key: kterm-swift-${{ runner.os }}-${{ hashFiles('app/KTerm/*.swift', 'app/KTerm/*.c', 'app/KTerm/*.cpp', 'app/KTerm/*.h', 'app/KTerm/Info.plist', 'scripts/build.sh', 'scripts/build_zsign.sh', 'scripts/zsign.patch') }}
+          restore-keys: |
+            kterm-swift-${{ runner.os }}-
+
+      - name: Test built-in shell commands, pipes, and redirects
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcrun swiftc app/KTerm/Shell.swift sample/shell/main.swift -o build/shell-test
+          build/shell-test
+
+      - name: Build app and unsigned IPA
+        run: bash scripts/build.sh
+
+      - name: Build tinycc for arm64 iOS
+        run: bash scripts/build_tcc.sh
+
+      - name: Test tinycc compiling hello.c to arm64 iOS Mach-O
+        run: |
+          set -euo pipefail
+          TCC_DIR=".build-cache/tcc/ios"
+          TCC="$TCC_DIR/tcc-ios-target"
+          mkdir -p build
+          file "$TCC_DIR/tcc" "$TCC_DIR/libtcc.a"
+          lipo -info "$TCC_DIR/tcc"
+          xcrun vtool -show-build "$TCC_DIR/tcc" | grep -E "platform IOS|minos 16.0"
+          "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -c sample/tcc/hello.c -o build/tcc-hello.o
+          file build/tcc-hello.o
+          "$TCC" -B"$PWD/$TCC_DIR" -nostdinc -shared sample/tcc/hello.c -o build/tcc-hello.dylib
+          file build/tcc-hello.dylib | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-hello.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-hello.dylib | grep libSystem
+          xcrun nm -u build/tcc-hello.dylib | grep _puts
+          xcrun otool -l build/tcc-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+
+      - name: Test libtcc API used by the app (cc shim) compiling phone_hello.c
+        run: |
+          set -euo pipefail
+          TCC_DIR=".build-cache/tcc/ios"
+          HOST_CC="$(xcrun --sdk macosx -f clang)"
+          HOST_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          mkdir -p build
+          "$HOST_CC" -isysroot "$HOST_SDK" -O2 -I"$TCC_DIR/headers" -c app/KTerm/tcc_shim.c -o build/tcc_shim_host.o
+          "$HOST_CC" -isysroot "$HOST_SDK" -O2 -c sample/tcc/tcc_api_test.c -o build/tcc_api_test.o
+          "$HOST_CC" -isysroot "$HOST_SDK" build/tcc_shim_host.o build/tcc_api_test.o "$TCC_DIR/libtcc-host.a" -o build/tcc-api-test
+          build/tcc-api-test sample/tcc/phone_hello.c build/tcc-api-hello.dylib "$PWD/$TCC_DIR"
+          file build/tcc-api-hello.dylib | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-api-hello.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-hello.dylib | grep libSystem
+          xcrun nm -u build/tcc-api-hello.dylib | grep _puts
+          xcrun nm -gU build/tcc-api-hello.dylib | grep kterm_main
+          xcrun otool -l build/tcc-api-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+          set +e
+          build/tcc-api-test sample/tcc/bad.c build/tcc-bad.dylib "$PWD/$TCC_DIR" > build/tcc-bad.log 2>&1
+          BAD_STATUS=$?
+          set -e
+          cat build/tcc-bad.log
+          if [ "$BAD_STATUS" -eq 0 ]; then
+            echo "error: bad.c should not compile" >&2
+            exit 1
+          fi
+          grep -E "bad.c:[0-9]+: error:" build/tcc-bad.log
+          grep -F "cc: hint:" build/tcc-bad.log
+          if [ -e build/tcc-bad.dylib ]; then
+            echo "error: bad.c produced a dylib" >&2
+            exit 1
+          fi
+          build/tcc-api-test sample/tcc/real_example.c build/tcc-api-real.dylib "$PWD/$TCC_DIR"
+          file build/tcc-api-real.dylib | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-api-real.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-real.dylib | grep libSystem
+          xcrun nm -u build/tcc-api-real.dylib | grep -E "_malloc|_snprintf|_qsort|_sqrt"
+          xcrun nm -gU build/tcc-api-real.dylib | grep kterm_main
+          xcrun otool -l build/tcc-api-real.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+
+      - name: Build sample dylib (ad-hoc or signed with repo secret)
+        id: sample
+        env:
+          IOS_CERT_P12: ${{ secrets.IOS_CERT_P12 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          bash sample/build_sample.sh build/hello.dylib
+
+          if [ -n "${IOS_CERT_P12:-}" ]; then
+            echo "$IOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/kterm-cert.p12"
+            KEYCHAIN="$RUNNER_TEMP/kterm-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+            security import "$RUNNER_TEMP/kterm-cert.p12" -P "${IOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+            security list-keychains -d user -s "$KEYCHAIN"
+
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/^ *1\)/ {print $2; exit}')"
+            if [ -z "$IDENTITY" ]; then
+              echo "::error::IOS_CERT_P12 was provided, but no code signing identity was found in it."
+              exit 1
+            fi
+            codesign --force --sign "$IDENTITY" --timestamp=none build/hello.dylib
+            codesign --verify --verbose build/hello.dylib
+            IDENTITY_NAME="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/^ *1\)/ {sub(/^ *1\) [0-9A-F]+ /, ""); print; exit}')"
+            echo "mode=signed with certificate: ${IDENTITY_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            codesign --force --sign - build/hello.dylib
+            echo "mode=ad-hoc (no IOS_CERT_P12 secret set)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify build outputs
+        run: |
+          set -euo pipefail
+          bash -n scripts/build.sh scripts/build_zsign.sh scripts/build_tcc.sh sample/build_sample.sh
+          ls -l build/KTerm.ipa build/hello.dylib
+          test -f build/KTerm.app/Assets.car
+          test -f build/KTerm.app/tcc/include/libtcc.h
+          test -f build/KTerm.app/tcc/include/stdio.h
+          test -f build/KTerm.app/tcc/include/stdint.h
+          test -f build/KTerm.app/tcc/include/limits.h
+          test -f build/KTerm.app/tcc/include/math.h
+          test -f build/KTerm.app/tcc/include/time.h
+          test -f build/KTerm.app/tcc/include/errno.h
+          test -f build/KTerm.app/tcc/include/assert.h
+          test -f build/KTerm.app/tcc/include/sys/types.h
+          test -f build/KTerm.app/tcc/include/sys/stat.h
+          test -f build/KTerm.app/tcc/libtcc1.a
+          test -f build/KTerm.app/tcc/runmain.o
+          test -f build/KTerm.app/tcc/libc.tbd
+          du -sh build/KTerm.app build/KTerm.ipa
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' build/KTerm.app/Info.plist
+          ls -l build/KTerm.app/Assets.car
+          unzip -l build/KTerm.ipa
+          file build/KTerm.app/KTerm
+          file build/hello.dylib
+          lipo -info build/KTerm.app/KTerm
+          echo "App Mach-O minimum/build platform:"
+          xcrun vtool -show-build build/KTerm.app/KTerm | head -20
+          echo "Dylib Mach-O minimum/build platform:"
+          xcrun vtool -show-build build/hello.dylib | head -20
+          echo "Dylib entry symbol:"
+          xcrun nm -gU build/hello.dylib | grep kterm_main
+
+      - name: Write run summary
+        env:
+          SAMPLE_SIGNING: ${{ steps.sample.outputs.mode }}
+        run: |
+          {
+            echo "## KTerm build"
+            echo ""
+            echo "| Item | Result |"
+            echo "| --- | --- |"
+            echo "| App | \`KTerm.ipa\` - arm64 iOS app, ad-hoc signed (unsigned IPA, no Apple ID) |"
+            echo "| Sample dylib | \`hello.dylib\` - arm64 iOS dylib, exports \`kterm_main\` |"
+            echo "| Sample dylib signing | ${SAMPLE_SIGNING} |"
+            echo ""
+            echo "Download the artifacts from this run page:"
+            echo "- \`KTerm-unsigned-ipa\` for SideStore or LiveContainer (it re-signs with your free Apple ID)."
+            echo "- \`KTerm-sample-dylib\` for the test program."
+            echo ""
+            if [[ "${SAMPLE_SIGNING}" == signed* ]]; then
+              echo "The sample dylib was signed with \`IOS_CERT_P12\`. Import the same certificate into KTerm (or use the same cert on the phone) to sign and load dylibs on the device."
+            else
+              echo "No \`IOS_CERT_P12\` secret is set, so the sample dylib is ad-hoc signed. On iOS 26/27 an ad-hoc dylib does not load, even with JIT on. Import your Apple ID certificate into KTerm (\`cert import\`) so KTerm signs the dylib on the phone before loading it."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: KTerm-unsigned-ipa
+          path: build/KTerm.ipa
+          if-no-files-found: error
+
+      - name: Upload sample dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: KTerm-sample-dylib
+          path: build/hello.dylib
+          if-no-files-found: error

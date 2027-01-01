@@ -1,0 +1,223 @@
+diff --git a/src/archo.cpp b/src/archo.cpp
+index 0ce2da0..ee673ac 100644
+--- a/src/archo.cpp
++++ b/src/archo.cpp
+@@ -337,9 +337,12 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
+ 	string strEntitlementsSlot;
+ 	string strDerEntitlementsSlot;
+ 
+-	string strEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+ 	ZSign::SlotBuildRequirements(strBundleId, pSignAsset->m_strSubjectCN, strRequirementsSlot);
+-	ZSign::SlotBuildEntitlements(IsExecute() ? pSignAsset->m_strEntitleData : strEmptyEntitlements, strEntitlementsSlot);
++	// Only the main executable carries entitlements. iOS refuses a library or bundle whose signature has an
++	// entitlements blob, even an empty one ("code signature invalid"), and codesign never writes one there.
++	if (IsExecute()) {
++		ZSign::SlotBuildEntitlements(pSignAsset->m_strEntitleData, strEntitlementsSlot);
++	}
+ 	ZSign::SlotBuildDerEntitlements(IsExecute() ? pSignAsset->m_strEntitleData : "", strDerEntitlementsSlot);
+ 
+ 	string strRequirementsSlotSHA1;
+@@ -625,8 +628,12 @@ uint32_t ZArchO::ReallocCodeSignSpace(const string& strNewFile)
+ 	case LC_SEGMENT_64:
+ 	{
+ 		segment_command_64* seglc = (segment_command_64*)m_pLinkEditSegment;
+-		seglc->vmsize = ZUtil::ByteAlign(BO((uint32_t)seglc->vmsize) + (uNewLength - m_uLength), 4096);
+-		seglc->vmsize = BO((uint32_t)seglc->vmsize);
++		uint32_t oldvmsize = BO((uint32_t)seglc->vmsize);
++		uint32_t newvmsize = ZUtil::ByteAlign(uNewLength - BO((uint32_t)seglc->fileoff), 16384);
++		if (newvmsize < oldvmsize) {
++			newvmsize = oldvmsize;
++		}
++		seglc->vmsize = BO(newvmsize);
+ 		seglc->filesize = uNewLength - BO((uint32_t)seglc->fileoff);
+ 		seglc->filesize = BO((uint32_t)seglc->filesize);
+ 	}
+diff --git a/src/common/log.cpp b/src/common/log.cpp
+index 0c591ef..9102449 100644
+--- a/src/common/log.cpp
++++ b/src/common/log.cpp
+@@ -38,6 +38,10 @@ void ZLog::_Print(const char* szLog, int nColor)
+ 			break;
+ 	}
+ 
++	// No colors: zsign is a library here, and its messages go to the launcher's log (spzsign.cpp), where
++	// the codes are stray bytes (grep takes the log for binary) and the reset, written after the line's
++	// newline, starts the next line. Not isatty: a devicectl or xcodebuild console is a terminal too.
++	szColor = NULL;
+ 	if (NULL != szColor) {
+ 		write(STDOUT_FILENO, szColor, strlen(szColor));
+ 	}
+diff --git a/src/openssl.cpp b/src/openssl.cpp
+index aca1b6b..495c53c 100644
+--- a/src/openssl.cpp
++++ b/src/openssl.cpp
+@@ -834,23 +834,45 @@ bool ZSignAsset::Init(
+ 	bool bAdhoc,
+ 	bool bSHA256Only,
+ 	bool bSingleBinary)
++{
++	string strCertData;
++	string strPKeyData;
++	string strProvData;
++	string strEntitleData;
++	if (!strEntitleFile.empty() && !ZFile::ReadFile(strEntitleFile.c_str(), strEntitleData) && bAdhoc) {
++		ZLog::Error(">>> Can't read entitlements file!\n");
++		return false;
++	}
++	if (!bAdhoc) {
++		ZFile::ReadFile(strProvFile.c_str(), strProvData);
++		ZFile::ReadFile(strPKeyFile.c_str(), strPKeyData);
++		if (!strCertFile.empty()) {
++			ZFile::ReadFile(strCertFile.c_str(), strCertData);
++		}
++	}
++	return InitData(strCertData, strPKeyData, strProvData, strEntitleData, strPassword, bAdhoc, bSHA256Only, bSingleBinary);
++}
++
++bool ZSignAsset::InitData(
++	const string& strCertData,
++	const string& strPKeyData,
++	const string& strProvData,
++	const string& strEntitleData,
++	const string& strPassword,
++	bool bAdhoc,
++	bool bSHA256Only,
++	bool bSingleBinary)
+ {
+ 	m_bAdhoc = bAdhoc;
+ 	m_bSHA256Only = bSHA256Only;
+ 	m_bSingleBinary = bSingleBinary;
++	m_strEntitleData = strEntitleData;
+ 
+ 	if (m_bAdhoc) {
+-		if (!strEntitleFile.empty()) {
+-			if (!ZFile::ReadFile(strEntitleFile.c_str(), m_strEntitleData)) {
+-				ZLog::Error(">>> Can't read entitlements file!\n");
+-				return false;
+-			}
+-		}
+ 		return true;
+ 	}
+ 
+-	ZFile::ReadFile(strProvFile.c_str(), m_strProvData);
+-	ZFile::ReadFile(strEntitleFile.c_str(), m_strEntitleData);
++	m_strProvData = strProvData;
+ 	if (m_strProvData.empty()) {
+ 		ZLog::Error(">>> Can't find provision file!\n");
+ 		return false;
+@@ -865,6 +887,10 @@ bool ZSignAsset::Init(
+ 			if (m_strEntitleData.empty()) {
+ 				jvProv["Entitlements"].style_write_plist(m_strEntitleData);
+ 			}
++			if (jvProv["ExpirationDate"].is_date() && jvProv["ExpirationDate"].as_date() < time(NULL)) {
++				ZLog::Error(">>> The app's provisioning profile has expired. Install the app again with SideStore.\n");
++				return false;
++			}
+ 		}
+ 	}
+ 
+@@ -875,7 +901,7 @@ bool ZSignAsset::Init(
+ 
+ 	X509* x509Cert = NULL;
+ 	EVP_PKEY* evpPKey = NULL;
+-	BIO* bioPKey = BIO_new_file(strPKeyFile.c_str(), "rb");
++	BIO* bioPKey = strPKeyData.empty() ? NULL : BIO_new_mem_buf(strPKeyData.data(), (int)strPKeyData.size());
+ 	if (NULL != bioPKey) {
+ 		evpPKey = PEM_read_bio_PrivateKey(bioPKey, NULL, NULL, (void*)strPassword.c_str());
+ 		if (NULL == evpPKey) {
+@@ -907,8 +933,8 @@ bool ZSignAsset::Init(
+ 		return false;
+ 	}
+ 
+-	if (NULL == x509Cert && !strCertFile.empty()) {
+-		BIO* bioCert = BIO_new_file(strCertFile.c_str(), "r");
++	if (NULL == x509Cert && !strCertData.empty()) {
++		BIO* bioCert = BIO_new_mem_buf(strCertData.data(), (int)strCertData.size());
+ 		if (NULL != bioCert) {
+ 			x509Cert = PEM_read_bio_X509(bioCert, NULL, 0, NULL);
+ 			if (NULL == x509Cert) {
+@@ -949,6 +975,49 @@ bool ZSignAsset::Init(
+ 		return false;
+ 	}
+ 
++	// The certificate must be one the app's provisioning profile lists, or iOS (amfid)
++	// refuses the signature with "code signature invalid". PKCS12_parse returns the
++	// p12's own certificate, so check it against the profile explicitly.
++	bool bCertListed = false;
++	for (size_t i = 0; i < jvProv["DeveloperCertificates"].size(); i++) {
++		string strCertData = jvProv["DeveloperCertificates"][i].as_data();
++		BIO* bioCert = BIO_new_mem_buf(strCertData.c_str(), (int)strCertData.size());
++		if (NULL != bioCert) {
++			X509* pCert = d2i_X509_bio(bioCert, NULL);
++			if (NULL != pCert) {
++				if (0 == X509_cmp(pCert, x509Cert)) {
++					bCertListed = true;
++				}
++				X509_free(pCert);
++			}
++			BIO_free(bioCert);
++		}
++		if (bCertListed) {
++			break;
++		}
++	}
++	if (!bCertListed) {
++		ZLog::Error(">>> This certificate is not listed in the app's provisioning profile. Import the certificate that SideStore used to sign this install of KTerm.\n");
++		return false;
++	}
++	if (X509_cmp_current_time(X509_get0_notBefore(x509Cert)) > 0) {
++		ZLog::Error(">>> This certificate is not valid yet.\n");
++		return false;
++	}
++	if (X509_cmp_current_time(X509_get0_notAfter(x509Cert)) < 0) {
++		ZLog::Error(">>> This certificate has expired. Import the certificate that SideStore used to sign this install of KTerm.\n");
++		return false;
++	}
++
++	// Apple's codesigner takes the team identifier from the signing certificate's OU.
++	// The provisioning profile's TeamIdentifier should agree, but the certificate is
++	// what the verifier compares the CodeDirectory teamID against.
++	unsigned char certOU[256];
++	int certOULen = X509_NAME_get_text_by_NID(X509_get_subject_name(x509Cert), NID_organizationalUnitName, (char *)certOU, sizeof(certOU));
++	if (certOULen > 0 && (size_t)certOULen < sizeof(certOU)) {
++		m_strTeamId.assign((const char *)certOU, (size_t)certOULen);
++	}
++
+ 	if (!GetCertSubjectCN(x509Cert, m_strSubjectCN)) {
+ 		ZLog::Error(">>> Can't find paired certificate subject common name!\n");
+ 		return false;
+diff --git a/src/openssl.h b/src/openssl.h
+index e7cb867..6f4562f 100644
+--- a/src/openssl.h
++++ b/src/openssl.h
+@@ -16,6 +16,17 @@ public:
+ 				bool bSHA256Only,
+ 				bool bSingleBinary);
+ 
++	// Init with the contents instead of paths: the key, certificate, profile, and entitlements never have to be
++	// written to a file. Init reads its files and calls this.
++	bool InitData(const string& strCertData,
++				const string& strPKeyData,
++				const string& strProvData,
++				const string& strEntitleData,
++				const string& strPassword,
++				bool bAdhoc,
++				bool bSHA256Only,
++				bool bSingleBinary);
++
+ 	bool GenerateCMS(const string& strCDHashData, 
+ 						const string& strCDHashesPlist, 
+ 						const string& strCodeDirectorySlotSHA1, 
+diff --git a/src/signing.cpp b/src/signing.cpp
+index d677dfe..a9dc7ca 100644
+--- a/src/signing.cpp
++++ b/src/signing.cpp
+@@ -485,7 +485,7 @@ bool ZSign::SlotBuildCodeDirectory(bool bAlternate,
+ 	cdHeader.hashSize = bAlternate ? 32 : 20;
+ 	cdHeader.hashType = bAlternate ? 2 : 1;
+ 	cdHeader.spare1 = 0;
+-	cdHeader.pageSize = 12;
++	cdHeader.pageSize = 14;
+ 	cdHeader.spare2 = 0;
+ 	cdHeader.scatterOffset = 0;
+ 	cdHeader.teamOffset = 0;

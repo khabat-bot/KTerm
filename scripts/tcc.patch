@@ -1,0 +1,130 @@
+diff --git a/libtcc.c b/libtcc.c
+index f48f203b..35ab9521 100644
+--- a/libtcc.c
++++ b/libtcc.c
+@@ -1004,7 +1004,7 @@ LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
+ # endif
+ 
+ #elif defined TCC_TARGET_MACHO
+-# ifdef TCC_IS_NATIVE
++# if defined TCC_IS_NATIVE && !defined TCC_TARGET_IOS
+     tcc_add_macos_sdkpath(s);
+ # endif
+ 
+diff --git a/tccmacho.c b/tccmacho.c
+index 062646e2..194d6d07 100644
+--- a/tccmacho.c
++++ b/tccmacho.c
+@@ -113,6 +113,7 @@ struct load_command {
+ #define LC_DYLD_INFO_ONLY (0x22|LC_REQ_DYLD)
+ #define LC_MAIN (0x28|LC_REQ_DYLD)
+ #define LC_SOURCE_VERSION 0x2A
++#define LC_UUID 0x1b
+ #define LC_BUILD_VERSION 0x32
+ #define LC_DYLD_EXPORTS_TRIE (0x33 | LC_REQ_DYLD)
+ #define LC_DYLD_CHAINED_FIXUPS (0x34 | LC_REQ_DYLD)
+@@ -274,6 +275,11 @@ struct linkedit_data_command {
+ };
+ 
+ #define PLATFORM_MACOS 1
++#ifdef TCC_TARGET_IOS
++#define PLATFORM_IOS 2
++#else
++#define PLATFORM_IOS PLATFORM_MACOS
++#endif
+ 
+ struct build_version_command {
+     uint32_t    cmd;            /* LC_BUILD_VERSION */
+@@ -291,6 +297,12 @@ struct source_version_command {
+     uint64_t  version;  /* A.B.C.D.E packed as a24.b10.c10.d10.e10 */
+ };
+ 
++struct uuid_command {
++    uint32_t  cmd;      /* LC_UUID */
++    uint32_t  cmdsize;  /* 24 */
++    unsigned char uuid[16]; /* the 128-bit UUID */
++};
++
+ struct symtab_command {
+     uint32_t        cmd;            /* LC_SYMTAB */
+     uint32_t        cmdsize;        /* sizeof(struct symtab_command) */
+@@ -1636,6 +1648,7 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+ #endif
+     struct build_version_command *dyldbv;
+     struct source_version_command *dyldsv;
++    struct uuid_command *uuidlc;
+     struct rpath_command *rpath;
+     struct dylinker_command *dyldlc;
+     struct symtab_command *symlc;
+@@ -1705,6 +1718,8 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+             }
+         } else
+           sk = sk_discard;
++        if (s->data_offset == 0 && s->sh_type != SHT_LINKEDIT)
++          continue;
+         s->prev = mo->sk_to_sect[sk].s;
+         mo->sk_to_sect[sk].s = s;
+ 	used_segment[skinfo[sk].seg_initial] = 1;
+@@ -1764,11 +1779,33 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+     }
+ 
+     dyldbv = add_lc(mo, LC_BUILD_VERSION, sizeof(*dyldbv));
+-    dyldbv->platform = PLATFORM_MACOS;
++    dyldbv->platform = PLATFORM_IOS;
++#ifdef TCC_TARGET_IOS
++    dyldbv->minos = (16 << 16);
++    dyldbv->sdk = (16 << 16);
++#else
+     dyldbv->minos = (10 << 16) + (6 << 8);
+     dyldbv->sdk = (10 << 16) + (6 << 8);
++#endif
+     dyldbv->ntools = 0;
+ 
++    /* dyld on iOS refuses to load a dylib that has no LC_UUID. */
++    uuidlc = add_lc(mo, LC_UUID, sizeof(*uuidlc));
++#ifdef __APPLE__
++    arc4random_buf(uuidlc->uuid, sizeof(uuidlc->uuid));
++#else
++    {
++        uint32_t seed = (uint32_t)time(NULL) ^ (uint32_t)clock();
++#ifndef _WIN32
++        seed ^= (uint32_t)getpid() << 16;
++#endif
++        for (i = 0; i < 16; i++) {
++            seed = seed * 1664525u + 1013904223u;
++            uuidlc->uuid[i] = (unsigned char)(seed >> 24);
++        }
++    }
++#endif
++
+     dyldsv = add_lc(mo, LC_SOURCE_VERSION, sizeof(*dyldsv));
+     dyldsv->version = 0;
+ 
+@@ -1917,6 +1954,13 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+         seg->vmsize = curaddr - seg->vmaddr;
+         seg->filesize = fileofs - seg->fileoff;
+     }
++    /* Apple's Mach-O segments are page aligned. */
++    for (i = 0; i < mo->nseg; i++) {
++        seg = get_segment(mo, i);
++        seg->vmsize = (seg->vmsize + SEG_PAGE_SIZE - 1) & -SEG_PAGE_SIZE;
++        if (strcmp(seg->segname, "__LINKEDIT") != 0)
++            seg->filesize = (seg->filesize + SEG_PAGE_SIZE - 1) & -SEG_PAGE_SIZE;
++    }
+ 
+     /* Fill symtab info */
+     symlc->symoff = mo->symtab->sh_offset;
+diff --git a/tccrun.c b/tccrun.c
+index b390cf70..b462530d 100644
+--- a/tccrun.c
++++ b/tccrun.c
+@@ -496,6 +496,9 @@ static int protect_pages(void *ptr, unsigned long length, int mode)
+     if (mode == 0 || mode == 3) {
+ #ifdef _WIN32
+         FlushInstructionCache(GetCurrentProcess(), ptr, length);
++#elif defined TCC_TARGET_IOS
++        extern void sys_icache_invalidate(void *start, size_t len);
++        sys_icache_invalidate(ptr, length);
+ #else
+         void __clear_cache(void *beginning, void *end);
+         __clear_cache(ptr, (char *)ptr + length);
