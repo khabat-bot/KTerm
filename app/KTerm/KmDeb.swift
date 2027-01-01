@@ -86,9 +86,13 @@ enum KmDeb {
     private static let symlinkFileType: UInt16 = 0o120000
 
     private static func shouldSkip(_ path: String) -> Bool {
-        return path.hasPrefix("usr/share/doc/")
-            || path.hasPrefix("usr/share/man/")
-            || path.hasPrefix("usr/share/locale/")
+        var relative = path
+        if relative.hasPrefix("var/jb/") {
+            relative.removeFirst("var/jb/".count)
+        }
+        return relative.hasPrefix("usr/share/doc/")
+            || relative.hasPrefix("usr/share/man/")
+            || relative.hasPrefix("usr/share/locale/")
     }
 
     static func extract(debData: Data, expectedNames: [String]) throws -> KmDebPayload {
