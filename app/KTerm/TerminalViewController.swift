@@ -32,21 +32,15 @@ private final class TerminalKeyButton: UIButton {
 }
 
 // Blink SGR state for a run of terminal output.
-private final class TerminalBlinkState: NSObject, NSCopying {
+private final class TerminalBlinkState: NSObject {
     let foreground: UIColor
-    let background: UIColor?
-    let hiddenColor: UIColor
+    let hiddenForeground: UIColor
     let rapid: Bool
 
-    init(foreground: UIColor, background: UIColor?, hiddenColor: UIColor, rapid: Bool) {
+    init(foreground: UIColor, hiddenForeground: UIColor, rapid: Bool) {
         self.foreground = foreground
-        self.background = background
-        self.hiddenColor = hiddenColor
+        self.hiddenForeground = hiddenForeground
         self.rapid = rapid
-    }
-
-    func copy(with zone: NSZone?) -> Any {
-        self
     }
 }
 
@@ -261,23 +255,11 @@ private final class TerminalAnsiRenderer {
                 }
                 let plain = String(combined[index..<plainEnd])
                 if !plain.isEmpty {
-                    // Solid color blocks (palette cells or block glyphs) blink
-                    // even when the program did not send SGR 5/6 itself.
-                    let blockGlyphs: Set<Character> = ["█", "●", "◆", "▲", "■", "★"]
-                    let isBlockRun: Bool
-                    if style.background != nil {
-                        isBlockRun = plain.allSatisfy { $0.isWhitespace || blockGlyphs.contains($0) }
-                    } else {
-                        isBlockRun = style.foreground != nil
-                            && plain.contains { blockGlyphs.contains($0) }
-                            && plain.allSatisfy { $0.isWhitespace || blockGlyphs.contains($0) }
-                    }
                     let styled = makeAttributes(
                         regularFont: regularFont,
                         boldFont: boldFont,
                         defaultForeground: defaultForeground,
-                        defaultBackground: defaultBackground,
-                        forceBlink: isBlockRun
+                        defaultBackground: defaultBackground
                     )
                     let chunk = NSAttributedString(string: plain, attributes: styled.attributes)
                     let start = result.length
@@ -426,8 +408,7 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor,
-        forceBlink: Bool
+        defaultBackground: UIColor
     ) -> (attributes: [NSAttributedString.Key: Any], blink: TerminalBlinkState?) {
         var foreground = style.foreground ?? defaultForeground
         var background = style.background
@@ -457,11 +438,10 @@ private final class TerminalAnsiRenderer {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
         var blink: TerminalBlinkState?
-        if style.blink || forceBlink {
+        if style.blink {
             blink = TerminalBlinkState(
                 foreground: foreground,
-                background: background,
-                hiddenColor: defaultBackground,
+                hiddenForeground: background ?? defaultBackground,
                 rapid: style.blinkRapid
             )
         }
@@ -867,14 +847,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if state.rapid {
             return tick % 2 == 1
         }
-        return tick % 4 >= 2
+        return (tick / 2) % 2 == 1
     }
 
     private func ensureBlinkTimer() {
         guard blinkTimer == nil else { return }
         blinkTick = 0
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(300))
         timer.setEventHandler { [weak self] in
             self?.advanceBlink()
         }
@@ -908,21 +888,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             let state = update.state
             guard range.location < length else { continue }
             let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
-            if blinkIsHidden(state, tick: tick) {
-                storage.addAttribute(.foregroundColor, value: state.hiddenColor, range: clamped)
-                if state.background != nil {
-                    storage.addAttribute(.backgroundColor, value: state.hiddenColor, range: clamped)
-                } else {
-                    storage.removeAttribute(.backgroundColor, range: clamped)
-                }
-            } else {
-                storage.addAttribute(.foregroundColor, value: state.foreground, range: clamped)
-                if let background = state.background {
-                    storage.addAttribute(.backgroundColor, value: background, range: clamped)
-                } else {
-                    storage.removeAttribute(.backgroundColor, range: clamped)
-                }
-            }
+            // Like xterm and VTE, the off phase hides the glyph by drawing it
+            // in the cell's background color; the background itself stays.
+            let color = blinkIsHidden(state, tick: tick) ? state.hiddenForeground : state.foreground
+            storage.addAttribute(.foregroundColor, value: color, range: clamped)
         }
         storage.endEditing()
         isMutatingText = false
