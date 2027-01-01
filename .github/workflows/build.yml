@@ -148,7 +148,7 @@ jobs:
       - name: Test km package manager
         run: |
           set -euo pipefail
-          xcrun swiftc app/KTerm/MachOProgram.swift app/KTerm/KmDeb.swift app/KTerm/Km.swift sample/km/main.swift -larchive -o build/km-test
+          xcrun swiftc app/KTerm/MachOProgram.swift app/KTerm/KmDeb.swift app/KTerm/Km.swift sample/km/main.swift -larchive -framework CryptoKit -o build/km-test
           build/km-test
           curl -L --fail -o build/fastfetch.deb https://github.com/owngoal-dev/fastfetch/releases/download/v2.73.1-1/wiki.qaq.fastfetch_2.73.1-1_iphoneos-arm64.deb
           build/km-test build/fastfetch.deb

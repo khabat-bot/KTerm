@@ -94,7 +94,8 @@ echo "==> Compiling Swift app"
   -larchive \
   -lc++ \
   -framework UIKit \
-  -framework Security
+  -framework Security \
+  -framework CryptoKit
 
 echo "==> Copying tcc runtime files into the app bundle"
 TCC_APP="$APP/tcc"
