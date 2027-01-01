@@ -47,6 +47,33 @@ final class ZSigner {
         loadIdentity() != nil
     }
 
+    // Returns nil when the stored certificate belongs to this install's provisioning profile and is valid.
+    func identityProblem() -> String? {
+        guard let identity = loadIdentity() else {
+            return "No signing certificate is imported."
+        }
+        guard let profile = try? embeddedProfileData() else {
+            return "KTerm has no embedded provisioning profile."
+        }
+        var err = [CChar](repeating: 0, count: 2048)
+        let rc: Int32 = identity.p12.withUnsafeBytes { p12Raw in
+            profile.withUnsafeBytes { profileRaw in
+                identity.password.withCString { passwordC in
+                    err.withUnsafeMutableBufferPointer { errBuf in
+                        kterm_zsign_check(
+                            p12Raw.baseAddress, identity.p12.count, passwordC,
+                            profileRaw.baseAddress, profile.count,
+                            errBuf.baseAddress, errBuf.count
+                        )
+                    }
+                }
+            }
+        }
+        if rc == 0 { return nil }
+        let message = String(cString: err)
+        return message.isEmpty ? "The certificate does not match this install of KTerm." : message
+    }
+
     private func loadIdentity() -> StoredIdentity? {
         var query = baseQuery
         query[kSecReturnData as String] = true

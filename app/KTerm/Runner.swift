@@ -534,9 +534,15 @@ final class ConsoleModel {
 
     private func helpText() -> String {
         let flags = readRuntimeFlags()
-        let certLine = ZSigner.shared.hasIdentity()
-            ? "Your signing certificate is imported. KTerm signs dylibs on this phone before it loads them."
-            : "No signing certificate is imported. Type cert to see how to add one."
+        let signer = ZSigner.shared
+        let certLine: String
+        if !signer.hasIdentity() {
+            certLine = "No signing certificate is imported. Type cert to see how to add one."
+        } else if let problem = signer.identityProblem() {
+            certLine = "Your imported signing certificate does not work for this install: \(problem) Type cert for details, or cert clear and cert import <file.p12> <password> with the certificate SideStore used to sign this install."
+        } else {
+            certLine = "Your signing certificate is imported. KTerm signs dylibs on this phone before it loads them."
+        }
         return """
         Commands:
           help          show this list
@@ -737,8 +743,18 @@ final class ConsoleModel {
         switch sub {
         case "":
             var lines = ["Signing certificate:"]
-            lines.append("  Imported: \(signer.hasIdentity() ? "yes" : "no")")
+            let imported = signer.hasIdentity()
+            lines.append("  Imported: \(imported ? "yes" : "no")")
             lines.append("  App provisioning profile (embedded.mobileprovision): \(signer.hasEmbeddedProfile ? "present" : "missing")")
+            if imported {
+                if let problem = signer.identityProblem() {
+                    lines.append("  Works for this install: no")
+                    lines.append("  Problem: \(problem)")
+                    lines.append("  Fix: cert clear, then cert import <file.p12> <password> with the certificate SideStore used to sign this install.")
+                } else {
+                    lines.append("  Works for this install: yes")
+                }
+            }
             lines.append("")
             lines.append(certHelpText())
             emitLine(lines.joined(separator: "\n"))
