@@ -1,7 +1,9 @@
 name: Build KTerm
 
 on:
+  # Pushes to PR branches run once via pull_request; push is only for main.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
