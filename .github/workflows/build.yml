@@ -54,6 +54,13 @@ jobs:
           restore-keys: |
             kterm-swift-${{ runner.os }}-
 
+      - name: Test built-in shell commands, pipes, and redirects
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcrun swiftc app/KTerm/Shell.swift sample/shell/main.swift -o build/shell-test
+          build/shell-test
+
       - name: Build app and unsigned IPA
         run: bash scripts/build.sh
 
