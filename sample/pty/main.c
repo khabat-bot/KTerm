@@ -63,6 +63,18 @@ static void sleep_milliseconds(int milliseconds) {
     nanosleep(&ts, NULL);
 }
 
+static void setup_child_stdio(int master, int slave) {
+    if (master >= 0) {
+        close(master);
+    }
+    dup2(slave, STDIN_FILENO);
+    dup2(slave, STDOUT_FILENO);
+    dup2(slave, STDERR_FILENO);
+    if (slave > STDERR_FILENO) {
+        close(slave);
+    }
+}
+
 static void setup_child_terminal(int master, int slave) {
     if (master >= 0) {
         close(master);
@@ -187,7 +199,7 @@ int main(void) {
         fail("fork failed");
     }
     if (child == 0) {
-        setup_child_terminal(master, slave);
+        setup_child_stdio(master, slave);
         if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO)) {
             _exit(11);
         }
@@ -213,7 +225,14 @@ int main(void) {
     char homeTemplate[] = "/tmp/kterm-pty-home-XXXXXX";
     char *home = mkdtemp(homeTemplate);
     check(home != NULL, "mkdtemp failed");
-    check(kterm_set_pty_size(master, 24, 80) == 0, "resize for vim failed");
+
+    // Use a fresh pty for vim; the first child exited without making the pty
+    // its controlling terminal, and vim gets its own session on this one.
+    close(master);
+    close(slave);
+    master = -1;
+    slave = -1;
+    check(kterm_open_output_pty(&master, &slave, 24, 80) == 0, "second pty open failed");
 
     child = fork();
     if (child < 0) {
