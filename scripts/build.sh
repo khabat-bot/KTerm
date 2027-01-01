@@ -77,6 +77,8 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/Runner.swift" \
   "$ROOT/app/KTerm/MachOProgram.swift" \
   "$ROOT/app/KTerm/AnsiText.swift" \
+  "$ROOT/app/KTerm/KmDeb.swift" \
+  "$ROOT/app/KTerm/Km.swift" \
   "$ROOT/app/KTerm/ZSigner.swift" \
   "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \
@@ -89,6 +91,7 @@ echo "==> Compiling Swift app"
   "$ZSIGN_OUT/libzsign.a" \
   "$ZSIGN_OUT/openssl/lib/libcrypto.a" \
   "$TCC_OUT/libtcc.a" \
+  -larchive \
   -lc++ \
   -framework UIKit \
   -framework Security

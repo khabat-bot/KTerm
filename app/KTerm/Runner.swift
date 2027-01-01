@@ -385,6 +385,7 @@ final class ConsoleModel {
     private var runStarting = false
     private var lookupGeneration = 0
     private var lookupActive = false
+    private var kmBusy = false
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -399,7 +400,7 @@ final class ConsoleModel {
     }
 
     var isBusy: Bool {
-        isRunning || pingStop != nil || ccStop != nil
+        isRunning || pingStop != nil || ccStop != nil || kmBusy
     }
 
     var isProgramRunning: Bool {
@@ -423,6 +424,10 @@ final class ConsoleModel {
         }
         if ccStop != nil {
             emitLine("[cc is compiling. Wait, or press Ctrl-C to stop.]")
+            return
+        }
+        if kmBusy {
+            emitLine("[km is running. Wait for it to finish.]")
             return
         }
         if pingStop != nil {
@@ -475,6 +480,8 @@ final class ConsoleModel {
             runCommand(tokens: rest)
         case "probe":
             probeCommand(tokens: rest)
+        case "km":
+            kmCommand(tokens: rest)
         case "edit", "nano":
             editCommand(tokens: rest)
         case "curl", "wget":
@@ -682,6 +689,8 @@ final class ConsoleModel {
           host <host>   same as nslookup
           ./name [args] run a program file in the current folder
           <name> [args] run a program from Documents/bin when a file with that name exists
+          km <command>  package manager: update, search, info, add, del, list, repo
+                        km add installs into Documents/bin so the bare name runs
           run <name>    load <current folder>/<name>.dylib and call \(entrySymbolName)
           probe         copy the bundled clang-built probe dylib here and run it with the same signer
           cc <file.c> [-o name]
@@ -702,7 +711,7 @@ final class ConsoleModel {
           echo hello > out.txt
           echo more >> out.txt
         They do not work inside a compiled program's output. cc, run, cert, ping,
-        nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
+        km, nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
 
         While ping runs, type stop or press Ctrl-C to stop it.
         ping uses a TCP connection check, not ICMP, because a normal iOS app
@@ -722,6 +731,31 @@ final class ConsoleModel {
 
         \(describeFlags(flags))
         """
+    }
+
+    private func kmCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("km: redirect (>) is not supported here.")
+                return
+            }
+        }
+        kmBusy = true
+        onPromptChange?()
+        let docs = shell.documentsURL
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Km.execute(arguments: words, documentsURL: docs) { [weak self] line, isError in
+                self?.emit(line + "\n", style: isError ? .error : .normal)
+            }
+            DispatchQueue.main.async {
+                self?.kmBusy = false
+                self?.onPromptChange?()
+            }
+        }
     }
 
     private func runCommand(tokens: [Shell.Token]) {
