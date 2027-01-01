@@ -41,7 +41,7 @@ final class Shell {
     ]
 
     private static let appCommands: Set<String> = [
-        "help", "clear", "run", "cc", "cert", "ping", "nslookup", "host"
+        "help", "clear", "run", "cc", "cert", "ping", "nslookup", "host", "probe"
     ]
 
     let documentsURL: URL
@@ -181,7 +181,7 @@ final class Shell {
         }
         let commands = pipelineCommands(tokens)
         if commands.count > 1, let first = commands.first, appCommands.contains(first) {
-            throw ShellError(message: "Pipes work only between KTerm built-ins. help, clear, run, cc, cert, ping, nslookup, and host cannot be in a pipe.\n")
+            throw ShellError(message: "Pipes work only between KTerm built-ins. help, clear, run, cc, cert, ping, nslookup, host, and probe cannot be in a pipe.\n")
         }
         Shell.recordHistory(text)
         return tokens

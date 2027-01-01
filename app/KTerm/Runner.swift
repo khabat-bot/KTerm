@@ -417,6 +417,8 @@ final class ConsoleModel {
             outputClear()
         case "run":
             runCommand(tokens: rest)
+        case "probe":
+            probeCommand(tokens: rest)
         case "edit", "nano":
             editCommand(tokens: rest)
         case "curl", "wget":
@@ -607,6 +609,7 @@ final class ConsoleModel {
                         look up the IP address of a host name
           host <host>   same as nslookup
           run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          probe         copy the bundled clang-built probe dylib here and run it with the same signer
           cc <file.c> [-o name]
                         compile a C file to a dylib in the current folder with the built-in
                         tcc compiler (default name: source name + .dylib), then run it
@@ -662,6 +665,35 @@ final class ConsoleModel {
             return
         }
         startRun(name: names[0])
+    }
+
+    private func probeCommand(tokens: [Shell.Token]) {
+        for token in tokens {
+            if case .redirect(_) = token {
+                emitLine("probe: redirect (>) is not supported here.")
+                return
+            }
+        }
+        if !tokens.isEmpty {
+            emitLine("Usage: probe")
+            return
+        }
+        let source = Bundle.main.bundlePath + "/kterm-probe.dylib"
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source) else {
+            emitLine("probe: the bundled probe dylib is missing from this app build.")
+            return
+        }
+        let destination = shell.currentDirectory.appendingPathComponent("kterm-probe.dylib")
+        try? fm.removeItem(at: destination)
+        do {
+            try fm.copyItem(atPath: source, toPath: destination.path)
+        } catch {
+            emitLine("probe: could not copy the probe dylib: \(error.localizedDescription)")
+            return
+        }
+        emitLine("[Testing the bundled clang-built probe dylib through the signer...]")
+        startRun(name: "kterm-probe.dylib")
     }
 
     private func editCommand(tokens: [Shell.Token]) {

@@ -106,6 +106,18 @@ if [ ! -f "$TCC_APP/include/libtcc.h" ] || [ ! -f "$TCC_APP/include/stdio.h" ] \
   exit 1
 fi
 
+echo "==> Building a clang-built probe dylib"
+"$CC" \
+  -arch arm64 \
+  -target arm64-apple-ios16.0 \
+  -isysroot "$SDK" \
+  -dynamiclib \
+  -O2 \
+  -fPIC \
+  -fvisibility=hidden \
+  -o "$APP/kterm-probe.dylib" \
+  "$ROOT/sample/tcc/phone_hello.c"
+
 echo "==> Copying Info.plist"
 cp "$ROOT/app/KTerm/Info.plist" "$APP/Info.plist"
 
