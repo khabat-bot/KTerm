@@ -1152,17 +1152,28 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func pointIsOnText(_ point: CGPoint) -> Bool {
-        guard textView.bounds.contains(point) else { return false }
+        guard textView.bounds.contains(point), textView.textStorage.length > 0 else { return false }
+        let container = textView.textContainer
+        let layoutManager = textView.layoutManager
         let containerPoint = CGPoint(
             x: point.x - textView.textContainerInset.left,
             y: point.y - textView.textContainerInset.top
         )
-        let used = textView.layoutManager.usedRect(for: textView.textContainer)
-        guard !used.isEmpty, used.insetBy(dx: -4, dy: -4).contains(containerPoint) else {
-            return false
+        let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: container)
+        guard glyphIndex < layoutManager.numberOfGlyphs else { return false }
+        let candidateIndices = [glyphIndex, glyphIndex - 1, glyphIndex + 1].filter {
+            $0 >= 0 && $0 < layoutManager.numberOfGlyphs
         }
-        // Use UIKit's hit test directly; glyph rectangles can miss taps near character edges.
-        return textView.characterRange(at: point) != nil
+        for candidate in candidateIndices {
+            let rect = layoutManager.boundingRect(
+                forGlyphRange: NSRange(location: candidate, length: 1),
+                in: container
+            )
+            if rect.insetBy(dx: -2, dy: -2).contains(containerPoint) {
+                return true
+            }
+        }
+        return false
     }
 
     private func moveCursorToInputLine() {
