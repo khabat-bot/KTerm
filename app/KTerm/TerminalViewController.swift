@@ -637,6 +637,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     // MARK: - Text selection and taps
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer.view === textView else { return true }
+        return !pointIsOnText(touch.location(in: textView))
+    }
+
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
@@ -652,10 +657,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func pointIsOnText(_ point: CGPoint) -> Bool {
-        guard let range = textView.characterRange(at: point) else { return false }
-        let rect = textView.firstRect(for: range)
-        guard !rect.isNull, !rect.isInfinite else { return false }
-        return rect.insetBy(dx: -2, dy: -2).contains(point)
+        // Use UIKit's hit test directly; glyph rectangles can miss taps near character edges.
+        textView.characterRange(at: point) != nil
     }
 
     private func moveCursorToInputLine() {
