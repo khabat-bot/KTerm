@@ -1,6 +1,6 @@
 // C wrapper around libtcc for KTerm's `cc` command.
-// Compiles one C file to an arm64 iOS executable with TCC_OUTPUT_EXE.
-// No JIT is used: tcc only writes a Mach-O program file.
+// Compiles one C file to an arm64 iOS dylib with TCC_OUTPUT_DLL.
+// No JIT is used: tcc only writes a Mach-O dylib file.
 
 #include <errno.h>
 #include <limits.h>
@@ -104,7 +104,7 @@ static void appendMessage(char *message, size_t messageLen, const char *text)
     }
 }
 
-// Compile sourcePath into outputPath as an arm64 iOS executable.
+// Compile sourcePath into outputPath as an arm64 iOS dylib.
 // tccDir is the bundled tcc folder (with include/, libc.tbd, libtcc1.a).
 // message receives all compiler warnings and errors (file:line: error: ...).
 // Returns 0 on success. On error returns 1 and leaves no file at outputPath.
@@ -140,7 +140,7 @@ int kterm_tcc_compile(const char *sourcePath, const char *outputPath, const char
     tcc_add_sysinclude_path(state, includePath);
     tcc_add_library_path(state, tccDir);
 
-    if (tcc_set_output_type(state, TCC_OUTPUT_EXE) < 0) {
+    if (tcc_set_output_type(state, TCC_OUTPUT_DLL) < 0) {
         capture.hadError = 1;
     }
 
@@ -153,7 +153,7 @@ int kterm_tcc_compile(const char *sourcePath, const char *outputPath, const char
     }
 
     // Remove a stale output and any old temp file first, so a failed compile
-    // never leaves a program at outputPath.
+    // never leaves a dylib at outputPath.
     unlink(outputPath);
     unlink(tempPath);
 
