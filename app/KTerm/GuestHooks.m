@@ -14,7 +14,6 @@
 #import <mach-o/loader.h>
 #import <mach-o/getsect.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <dlfcn.h>
 #import <ptrauth.h>
 #import <stdlib.h>
@@ -37,6 +36,11 @@
 
 extern const char **_CFGetProcessPath(void);
 extern const char **_CFGetProgname(void);
+extern volatile kern_return_t litehook_vm_protect(mach_port_name_t target,
+                                                  mach_vm_address_t address,
+                                                  mach_vm_size_t size,
+                                                  boolean_t set_maximum,
+                                                  vm_prot_t new_protection);
 
 // MARK: - Small helpers
 
@@ -137,7 +141,7 @@ static uint64_t aarch64_emulate_adrp_ldr(uint32_t instruction, uint32_t ldrInstr
 
 static kern_return_t kterm_vm_protect(mach_port_name_t task, mach_vm_address_t address,
                                       mach_vm_size_t size, boolean_t set_max, vm_prot_t prot) {
-    return mach_vm_protect(task, address, size, set_max, prot);
+    return litehook_vm_protect(task, address, size, set_max, prot);
 }
 
 // MARK: - NSBundle and CFBundle main bundle overrides
