@@ -319,22 +319,25 @@ final class ConsoleModel {
     }()
     private var session: Session?
     private var pingStop: StopFlag?
+    private var ccStop: StopFlag?
     private var runStarting = false
     private var lookupGeneration = 0
     private var lookupActive = false
 
     var promptText: String {
+        if ccStop != nil { return "cc>" }
         if pingStop != nil { return "ping>" }
         return isRunning ? ">" : shell.folderName + " $"
     }
 
     var placeholderText: String {
+        if ccStop != nil { return "compiling... press Ctrl-C to stop" }
         if pingStop != nil { return "type stop to stop ping" }
         return isRunning ? "input for program" : "type a command"
     }
 
     var isBusy: Bool {
-        isRunning || pingStop != nil
+        isRunning || pingStop != nil || ccStop != nil
     }
 
     var isProgramRunning: Bool {
@@ -354,6 +357,10 @@ final class ConsoleModel {
     func submit(_ rawLine: String) {
         if rawLine.contains("\u{3}") {
             interrupt()
+            return
+        }
+        if ccStop != nil {
+            emitLine("[cc is compiling. Wait, or press Ctrl-C to stop.]")
             return
         }
         if pingStop != nil {
@@ -404,6 +411,8 @@ final class ConsoleModel {
             outputClear()
         case "run":
             runCommand(tokens: rest)
+        case "cc":
+            ccCommand(tokens: rest)
         case "cert":
             handleCert(tokens: rest)
         case "ping":
@@ -427,6 +436,14 @@ final class ConsoleModel {
     }
 
     func interrupt() {
+        if let stop = ccStop {
+            if !stop.isStopped {
+                stop.stop()
+                emitLine("^C")
+                emitLine("[Stopping cc...]")
+            }
+            return
+        }
         if pingStop != nil {
             emitLine("^C")
             stopPing()
@@ -541,6 +558,10 @@ final class ConsoleModel {
                         look up the IP address of a host name
           host <host>   same as nslookup
           run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          cc <file.c> [-o name]
+                        compile a C file to a dylib in the current folder with the built-in
+                        tcc compiler (default name: source name + .dylib), then run it
+                        like run. Errors show file and line and leave no dylib.
           cert          show the signing certificate status
           cert import <file.p12> [password]
                         import your Apple ID certificate into KTerm
@@ -552,6 +573,11 @@ final class ConsoleModel {
         While ping runs, type stop or press Ctrl-C to stop it.
         ping uses a TCP connection check, not ICMP, because a normal iOS app
         cannot send ICMP packets.
+
+        For cc, the C file must be inside Documents and define:
+          int \(entrySymbolName)(int argc, char **argv)
+        The app has no system headers. Bundled tcc headers are in tcc/include;
+        cc also provides small stdio.h, string.h, and stdlib.h headers.
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
         The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
@@ -831,6 +857,185 @@ final class ConsoleModel {
                 self.emit(output)
             }
         }
+    }
+
+    // MARK: - Compile
+
+    // Resolve a typed path inside Documents (same rules as Shell), without changing Shell.
+    private func resolveCCPath(_ raw: String) -> URL? {
+        if raw.isEmpty { return nil }
+        let docs = shell.documentsURL
+        let docsPath = docs.path
+        var components: [String] = []
+        if raw == "/" || raw == "~" {
+            components = []
+        } else if raw.hasPrefix("~/") {
+            components = String(raw.dropFirst(2)).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        } else if raw.hasPrefix("/") {
+            let standardPath = URL(fileURLWithPath: raw).standardizedFileURL.path
+            if standardPath == docsPath {
+                components = []
+            } else if standardPath.hasPrefix(docsPath + "/") {
+                components = String(standardPath.dropFirst(docsPath.count + 1)).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            } else if raw.hasPrefix(docsPath) {
+                return nil
+            } else {
+                components = String(raw.drop(while: { $0 == "/" })).split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            }
+        } else {
+            let currentPath = shell.currentDirectory.path
+            if currentPath.hasPrefix(docsPath + "/") {
+                let relative = String(currentPath.dropFirst(docsPath.count + 1))
+                components = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            }
+            components.append(contentsOf: raw.split(separator: "/", omittingEmptySubsequences: true).map(String.init))
+        }
+        var stack: [String] = []
+        for component in components {
+            if component.isEmpty || component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(component)
+        }
+        var url = docs
+        for component in stack {
+            url.appendPathComponent(component)
+        }
+        url = url.standardizedFileURL
+        let docsRealPath = docs.resolvingSymlinksInPath().standardizedFileURL.path
+        var checkURL = url
+        while checkURL.path != docsPath && checkURL.path.hasPrefix(docsPath + "/") && !FileManager.default.fileExists(atPath: checkURL.path) {
+            checkURL.deleteLastPathComponent()
+        }
+        let realCheck = checkURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard realCheck == docsRealPath || realCheck.hasPrefix(docsRealPath + "/") else { return nil }
+        return url
+    }
+
+    private func ccCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("cc: redirect (>) is not supported here.")
+                return
+            }
+        }
+
+        var sourceName: String?
+        var outputName: String?
+        var index = 0
+        while index < words.count {
+            let word = words[index]
+            if word == "-o" {
+                guard index + 1 < words.count else {
+                    emitLine("Usage: cc <file.c> [-o name]")
+                    return
+                }
+                if outputName != nil {
+                    emitLine("cc: more than one -o option.")
+                    return
+                }
+                outputName = words[index + 1]
+                index += 2
+            } else if word.hasPrefix("-") && word.count > 1 {
+                emitLine("cc: unknown option: \(word)")
+                emitLine("Usage: cc <file.c> [-o name]")
+                return
+            } else if sourceName == nil {
+                sourceName = word
+                index += 1
+            } else {
+                emitLine("cc: only one source file is supported.")
+                emitLine("Usage: cc <file.c> [-o name]")
+                return
+            }
+        }
+
+        guard let source = sourceName, !source.isEmpty else {
+            emitLine("Usage: cc <file.c> [-o name]")
+            return
+        }
+        guard ccStop == nil else {
+            emitLine("cc is already compiling.")
+            return
+        }
+        guard let sourceURL = resolveCCPath(source) else {
+            emitLine("cc: path is outside Documents: \(source)")
+            return
+        }
+        let fm = FileManager.default
+        var isSourceDir: ObjCBool = false
+        guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isSourceDir), !isSourceDir.boolValue else {
+            emitLine("cc: file not found: \(source)")
+            return
+        }
+
+        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        var chosenName = outputName ?? (baseName + ".dylib")
+        if chosenName.isEmpty || chosenName == "." || chosenName == ".." || chosenName.contains("/") {
+            emitLine("cc: output name must be a file name in the current folder, without /: \(chosenName)")
+            return
+        }
+        if !chosenName.hasSuffix(".dylib") {
+            chosenName += ".dylib"
+        }
+        guard let outputURL = resolveCCPath(chosenName) else {
+            emitLine("cc: path is outside Documents: \(chosenName)")
+            return
+        }
+        if outputURL.path == sourceURL.path {
+            emitLine("cc: output file must be different from the source file.")
+            return
+        }
+        var isOutputDir: ObjCBool = false
+        if fm.fileExists(atPath: outputURL.path, isDirectory: &isOutputDir), isOutputDir.boolValue {
+            emitLine("cc: output path is a folder: \(chosenName)")
+            return
+        }
+
+        let sourcePath = sourceURL.path
+        let outputPath = outputURL.path
+        let stop = StopFlag()
+        ccStop = stop
+        onPromptChange?()
+        emitLine("cc: compiling \(source) -> \(chosenName)...")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = TccCompiler.compile(sourcePath: sourcePath, outputPath: outputPath)
+            DispatchQueue.main.async {
+                guard let self = self, self.ccStop === stop else { return }
+                self.finishCompile(result: result, outputPath: outputPath, chosenName: chosenName, stopped: stop.isStopped)
+            }
+        }
+    }
+
+    private func finishCompile(result: TccCompiler.Result, outputPath: String, chosenName: String, stopped: Bool) {
+        ccStop = nil
+        onPromptChange?()
+        if stopped {
+            if FileManager.default.fileExists(atPath: outputPath) {
+                try? FileManager.default.removeItem(atPath: outputPath)
+            }
+            emitLine("[cc stopped]")
+            return
+        }
+        if !result.message.isEmpty {
+            emit(result.message)
+            if !result.message.hasSuffix("\n") {
+                emit("\n")
+            }
+        }
+        if !result.ok {
+            emitLine("cc: compile failed. No dylib was produced.")
+            return
+        }
+        emitLine("cc: built \(chosenName)")
+        startRun(name: chosenName)
     }
 
     // MARK: - Run
