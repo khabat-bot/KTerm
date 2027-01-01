@@ -261,10 +261,19 @@ final class ZSigner {
             }
             return true
         }
+        var synced = true
+        if ok {
+            while fsync(fd) != 0 {
+                if errno == EINTR { continue }
+                synced = false
+                break
+            }
+        }
+        let writeError = errno
         close(fd)
-        if !ok {
+        if !ok || !synced {
             try? FileManager.default.removeItem(at: url)
-            throw ZSignError(message: "Could not write the signed file (errno \(errno)).")
+            throw ZSignError(message: "Could not write the signed file (errno \(writeError)).")
         }
     }
 }
