@@ -799,7 +799,7 @@ static NSArray<UIWindow *> *allApplicationWindows(UIApplication *app) {
 static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
     for (UIWindow *window in allApplicationWindows(app)) {
-        if (window.rootViewController != nil) {
+        if (!window.hidden && window.rootViewController != nil) {
             [result addObject:window];
         }
     }
@@ -809,7 +809,7 @@ static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
 static NSArray<UIWindow *> *collectNewWindows(UIApplication *app, NSArray<UIWindow *> *oldWindows) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
     for (UIWindow *window in allApplicationWindows(app)) {
-        if (![oldWindows containsObject:window] && window.rootViewController != nil) {
+        if (!window.hidden && ![oldWindows containsObject:window] && window.rootViewController != nil) {
             [result addObject:window];
         }
     }

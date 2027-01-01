@@ -258,9 +258,6 @@ final class IpaLauncher: NSObject {
             backgroundObserver = nil
         }
         overlayWindow?.isHidden = true
-        overlayWindow?.windowScene = nil
-        overlayWindow?.rootViewController = nil
-        overlayWindow = nil
 
         kterm_guest_ui_stop()
         kterm_guest_hooks_deactivate()
@@ -274,15 +271,20 @@ final class IpaLauncher: NSObject {
     private func showCloseOverlay() {
         let scene = SceneDelegate.current?.windowScene
         let window: UIWindow
-        if let scene = scene {
-            window = UIWindow(windowScene: scene)
+        if let existing = overlayWindow {
+            window = existing
         } else {
-            window = UIWindow(frame: UIScreen.main.bounds)
+            if let scene = scene {
+                window = UIWindow(windowScene: scene)
+            } else {
+                window = UIWindow(frame: UIScreen.main.bounds)
+            }
+            window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
+            window.backgroundColor = .clear
+            window.isOpaque = false
+            window.rootViewController = overlayController()
+            overlayWindow = window
         }
-        window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.rootViewController = overlayController()
         if let scene = scene {
             let bounds = scene.coordinateSpace.bounds
             var topInset: CGFloat = 0
@@ -297,7 +299,6 @@ final class IpaLauncher: NSObject {
             window.frame = CGRect(x: bounds.width - 86, y: 64, width: 76, height: 36)
         }
         window.isHidden = false
-        overlayWindow = window
     }
 
     private func overlayController() -> UIViewController {
