@@ -83,6 +83,7 @@ jobs:
           xcrun vtool -show-build build/tcc-hello.dylib | grep -E "platform IOS|minos 16.0"
           otool -L build/tcc-hello.dylib | grep libSystem
           xcrun nm -u build/tcc-hello.dylib | grep _puts
+          xcrun otool -l build/tcc-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 
       - name: Test libtcc API used by the app (cc shim) compiling phone_hello.c
         run: |
@@ -100,6 +101,7 @@ jobs:
           otool -L build/tcc-api-hello.dylib | grep libSystem
           xcrun nm -u build/tcc-api-hello.dylib | grep _puts
           xcrun nm -gU build/tcc-api-hello.dylib | grep kterm_main
+          xcrun otool -l build/tcc-api-hello.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
           set +e
           build/tcc-api-test sample/tcc/bad.c build/tcc-bad.dylib "$PWD/$TCC_DIR" > build/tcc-bad.log 2>&1
           BAD_STATUS=$?
@@ -121,6 +123,7 @@ jobs:
           otool -L build/tcc-api-real.dylib | grep libSystem
           xcrun nm -u build/tcc-api-real.dylib | grep -E "_malloc|_snprintf|_qsort|_sqrt"
           xcrun nm -gU build/tcc-api-real.dylib | grep kterm_main
+          xcrun otool -l build/tcc-api-real.dylib | grep -A2 "cmd LC_UUID" | grep -Eq "uuid [0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
 
       - name: Build sample dylib (ad-hoc or signed with repo secret)
         id: sample

@@ -12,10 +12,18 @@ index f48f203b..35ab9521 100644
  # endif
  
 diff --git a/tccmacho.c b/tccmacho.c
-index 062646e2..09c01e81 100644
+index 062646e2..0b753a45 100644
 --- a/tccmacho.c
 +++ b/tccmacho.c
-@@ -274,6 +274,11 @@ struct linkedit_data_command {
+@@ -113,6 +113,7 @@ struct load_command {
+ #define LC_DYLD_INFO_ONLY (0x22|LC_REQ_DYLD)
+ #define LC_MAIN (0x28|LC_REQ_DYLD)
+ #define LC_SOURCE_VERSION 0x2A
++#define LC_UUID 0x1b
+ #define LC_BUILD_VERSION 0x32
+ #define LC_DYLD_EXPORTS_TRIE (0x33 | LC_REQ_DYLD)
+ #define LC_DYLD_CHAINED_FIXUPS (0x34 | LC_REQ_DYLD)
+@@ -274,6 +275,11 @@ struct linkedit_data_command {
  };
  
  #define PLATFORM_MACOS 1
@@ -27,7 +35,28 @@ index 062646e2..09c01e81 100644
  
  struct build_version_command {
      uint32_t    cmd;            /* LC_BUILD_VERSION */
-@@ -1764,9 +1769,14 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+@@ -291,6 +297,12 @@ struct source_version_command {
+     uint64_t  version;  /* A.B.C.D.E packed as a24.b10.c10.d10.e10 */
+ };
+ 
++struct uuid_command {
++    uint32_t  cmd;      /* LC_UUID */
++    uint32_t  cmdsize;  /* 24 */
++    unsigned char uuid[16]; /* the 128-bit UUID */
++};
++
+ struct symtab_command {
+     uint32_t        cmd;            /* LC_SYMTAB */
+     uint32_t        cmdsize;        /* sizeof(struct symtab_command) */
+@@ -1636,6 +1648,7 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+ #endif
+     struct build_version_command *dyldbv;
+     struct source_version_command *dyldsv;
++    struct uuid_command *uuidlc;
+     struct rpath_command *rpath;
+     struct dylinker_command *dyldlc;
+     struct symtab_command *symlc;
+@@ -1764,11 +1777,33 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
      }
  
      dyldbv = add_lc(mo, LC_BUILD_VERSION, sizeof(*dyldbv));
@@ -42,7 +71,26 @@ index 062646e2..09c01e81 100644
 +#endif
      dyldbv->ntools = 0;
  
++    /* dyld on iOS refuses to load a dylib that has no LC_UUID. */
++    uuidlc = add_lc(mo, LC_UUID, sizeof(*uuidlc));
++#ifdef __APPLE__
++    arc4random_buf(uuidlc->uuid, sizeof(uuidlc->uuid));
++#else
++    {
++        uint32_t seed = (uint32_t)time(NULL) ^ (uint32_t)clock();
++#ifndef _WIN32
++        seed ^= (uint32_t)getpid() << 16;
++#endif
++        for (i = 0; i < 16; i++) {
++            seed = seed * 1664525u + 1013904223u;
++            uuidlc->uuid[i] = (unsigned char)(seed >> 24);
++        }
++    }
++#endif
++
      dyldsv = add_lc(mo, LC_SOURCE_VERSION, sizeof(*dyldsv));
+     dyldsv->version = 0;
+ 
 diff --git a/tccrun.c b/tccrun.c
 index b390cf70..b462530d 100644
 --- a/tccrun.c
