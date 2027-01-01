@@ -652,7 +652,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     @objc private func terminalTapped(_ gesture: UITapGestureRecognizer) {
-        guard gesture.state == .ended, !textView.isDecelerating, !tailDetached else { return }
+        guard gesture.state == .ended, !tailDetached else { return }
         let point = gesture.location(in: textView)
         guard !pointIsOnText(point) else { return }
         moveCursorToInputLine()
@@ -666,10 +666,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func moveCursorToInputLine() {
+        stickToBottom = true
         let length = inputLength()
         let offset = max(0, min(lastCursorOffset, length))
         setSelection(NSRange(location: inputStart + offset, length: 0))
         textView.typingAttributes = inputAttributes
+        scrollToBottom(animated: false)
     }
 
     // MARK: - History
