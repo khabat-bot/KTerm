@@ -748,9 +748,9 @@ final class ConsoleModel {
         onPromptChange?()
         let docs = shell.documentsURL
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            Km.execute(arguments: words, documentsURL: docs) { [weak self] line, isError in
+            Km.execute(arguments: words, documentsURL: docs, emit: { [weak self] line, isError in
                 self?.emit(line + "\n", style: isError ? .error : .normal)
-            }
+            })
             DispatchQueue.main.async {
                 self?.kmBusy = false
                 self?.onPromptChange?()

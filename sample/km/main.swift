@@ -158,8 +158,10 @@ defer { try? fm.removeItem(at: docs) }
 let executable = makeSyntheticExecutable()
 let fastfetchDeb = makeDeb(commandName: "fastfetch", executable: executable)
 let depDeb = makeDeb(commandName: "depbin", executable: executable)
+let needsDepDeb = makeDeb(commandName: "needsdep", executable: executable)
 let fastfetchSHA = sha256Hex(fastfetchDeb)
 let depSHA = sha256Hex(depDeb)
+let needsDepSHA = sha256Hex(needsDepDeb)
 
 // Index parser: selects the newest iphoneos-arm64 entry, ignores arm64e, and resolves the Name alias.
 let indexText = """
@@ -206,7 +208,7 @@ Version: 1.0
 Name: needsdep
 Depends: firmware (>= 15.0), depbin
 Filename: debs/needsdep.deb
-SHA256: \(depSHA)
+SHA256: \(needsDepSHA)
 Description: Package with a dependency
 
 Package: missing.dep
@@ -229,7 +231,6 @@ Description: Bad digest package
 
 let repoBase = URL(string: "https://repo.example/root/")!
 let parsed = try! KmIndex.parsePackages(text: indexText, repoBase: repoBase)
-let latest = KmIndex.latestPackages(from: parsed)
 let fastfetch = KmIndex.findPackage("fastfetch", in: parsed)
 check(fastfetch != nil, "find package by Name alias")
 check(fastfetch?.package == "wiki.qaq.fastfetch", "fastfetch package id")
@@ -266,7 +267,7 @@ let downloads: [String: Data] = [
     indexURL: Data(indexText.utf8),
     "https://repo.example/root/debs/fastfetch.deb": fastfetchDeb,
     "https://repo.example/root/debs/dep.deb": depDeb,
-    "https://repo.example/root/debs/needsdep.deb": depDeb,
+    "https://repo.example/root/debs/needsdep.deb": needsDepDeb,
     "https://repo.example/root/debs/badsha.deb": depDeb,
 ]
 let fetch: (URL) throws -> Data = { url in

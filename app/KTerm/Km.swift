@@ -227,7 +227,8 @@ enum KmIndex {
                 if let key = lastField {
                     let continuation = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     let existing = fields[key] ?? ""
-                    fields[key] = existing.isEmpty ? continuation : existing + " " + continuation
+                    let separator = key == "description" ? "\n" : " "
+                    fields[key] = existing.isEmpty ? continuation : existing + separator + continuation
                 }
                 continue
             }
@@ -790,7 +791,13 @@ enum Km {
             lines.append("SHA256: missing")
         }
         if let desc = pkg.description, !desc.isEmpty {
-            lines.append("Description: \(desc)")
+            let descLines = desc.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            if let first = descLines.first {
+                lines.append("Description: \(first)")
+            }
+            for extra in descLines.dropFirst() {
+                lines.append("  \(extra)")
+            }
         }
         return lines
     }
