@@ -389,7 +389,7 @@ final class IpaLauncher: NSObject {
 
     private static func signAppBundle(at appURL: URL) throws {
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(at: appURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: []) else {
+        guard let enumerator = fm.enumerator(at: appURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], options: [], errorHandler: nil) else {
             throw IpaError.message("could not read the app bundle to sign it")
         }
         var files: [URL] = []
@@ -461,7 +461,7 @@ final class IpaLauncher: NSObject {
     // MARK: - Scene bridge used by SceneDelegate
 
     static func recordSceneOptions(_ options: UIScene.ConnectionOptions) {
-        kterm_guest_store_scene_options(Unmanaged.passUnretained(options).toOpaque())
+        kterm_guest_store_scene_options(UnsafeRawPointer(Unmanaged.passUnretained(options).toOpaque()))
     }
 
     static func sceneForward(_ event: Int32) {
