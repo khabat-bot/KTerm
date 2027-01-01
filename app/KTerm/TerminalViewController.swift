@@ -2675,13 +2675,18 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
         committedLength -= removeLength
-        blinkRuns = blinkRuns.compactMap { run in
+        var shiftedBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
+        for run in blinkRuns {
             let end = run.range.location + run.range.length
-            if end <= removeLength { return nil }
+            if end <= removeLength { continue }
             let newLocation = max(0, run.range.location - removeLength)
             let newEnd = end - removeLength
-            return (range: NSRange(location: newLocation, length: newEnd - newLocation), state: run.state)
+            shiftedBlinkRuns.append((
+                range: NSRange(location: newLocation, length: newEnd - newLocation),
+                state: run.state
+            ))
         }
+        blinkRuns = shiftedBlinkRuns
         if tailAttached {
             lastCursorOffset = savedCursor
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))
