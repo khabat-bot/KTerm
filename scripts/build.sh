@@ -29,6 +29,10 @@ bash "$ROOT/scripts/build_zsign.sh"
 ZSIGN_OUT="$CACHE_DIR/zsign/ios"
 ZSIGN_INC="$ZSIGN_OUT/include/zsign"
 
+echo "==> Building tinycc for iOS"
+bash "$ROOT/scripts/build_tcc.sh"
+TCC_OUT="$CACHE_DIR/tcc/ios"
+
 echo "==> Compiling C crash guard"
 "$CC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -50,6 +54,15 @@ echo "==> Compiling zsign shim"
   -c "$ROOT/app/KTerm/signer_shim.cpp" \
   -o "$OBJ/signer_shim.o"
 
+echo "==> Compiling tcc shim"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -I"$TCC_OUT/headers" \
+  -c "$ROOT/app/KTerm/tcc_shim.c" \
+  -o "$OBJ/tcc_shim.o"
+
 echo "==> Compiling Swift app"
 "$SWIFTC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -63,15 +76,32 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/AppDelegate.swift" \
   "$ROOT/app/KTerm/Runner.swift" \
   "$ROOT/app/KTerm/ZSigner.swift" \
+  "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \
   "$OBJ/signer_shim.o" \
+  "$OBJ/tcc_shim.o" \
   "$ZSIGN_OUT/libzsign.a" \
   "$ZSIGN_OUT/openssl/lib/libcrypto.a" \
+  "$TCC_OUT/libtcc.a" \
   -lc++ \
   -framework UIKit \
   -framework Security
+
+echo "==> Copying tcc runtime files into the app bundle"
+TCC_APP="$APP/tcc"
+rm -rf "$TCC_APP"
+mkdir -p "$TCC_APP/include"
+cp "$TCC_OUT/include/"*.h "$TCC_APP/include/"
+cp "$TCC_OUT/libtcc1.a" "$TCC_OUT/runmain.o" "$TCC_OUT/libc.tbd" "$TCC_APP/"
+
+if [ ! -f "$TCC_APP/include/libtcc.h" ] || [ ! -f "$TCC_APP/include/stdio.h" ] \
+   || [ ! -f "$TCC_APP/libtcc1.a" ] || [ ! -f "$TCC_APP/runmain.o" ] \
+   || [ ! -f "$TCC_APP/libc.tbd" ]; then
+  echo "error: tcc runtime files are missing from $TCC_APP" >&2
+  exit 1
+fi
 
 echo "==> Copying Info.plist"
 cp "$ROOT/app/KTerm/Info.plist" "$APP/Info.plist"

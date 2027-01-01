@@ -42,7 +42,7 @@ jobs:
           path: |
             .build-cache/tcc/ios
             .build-cache/tcc/host
-          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch') }}
+          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch', 'app/KTerm/tcc_include/*.h') }}
           restore-keys: |
             kterm-tcc-${{ runner.os }}-
 
@@ -76,6 +76,36 @@ jobs:
           xcrun vtool -show-build build/tcc-hello.dylib | grep -E "platform IOS|minos 16.0"
           otool -L build/tcc-hello.dylib | grep libSystem
           xcrun nm -u build/tcc-hello.dylib | grep _puts
+
+      - name: Test libtcc API used by the app (cc shim) compiling phone_hello.c
+        run: |
+          set -euo pipefail
+          TCC_DIR=".build-cache/tcc/ios"
+          HOST_CC="$(xcrun --sdk macosx -f clang)"
+          mkdir -p build
+          "$HOST_CC" -O2 -I"$TCC_DIR/headers" -c app/KTerm/tcc_shim.c -o build/tcc_shim_host.o
+          "$HOST_CC" -O2 -c sample/tcc/tcc_api_test.c -o build/tcc_api_test.o
+          "$HOST_CC" build/tcc_shim_host.o build/tcc_api_test.o "$TCC_DIR/libtcc-host.a" -o build/tcc-api-test
+          build/tcc-api-test sample/tcc/phone_hello.c build/tcc-api-hello.dylib "$PWD/$TCC_DIR"
+          file build/tcc-api-hello.dylib | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-api-hello.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-hello.dylib | grep libSystem
+          xcrun nm -u build/tcc-api-hello.dylib | grep _puts
+          xcrun nm -gU build/tcc-api-hello.dylib | grep kterm_main
+          set +e
+          build/tcc-api-test sample/tcc/bad.c build/tcc-bad.dylib "$PWD/$TCC_DIR" > build/tcc-bad.log 2>&1
+          BAD_STATUS=$?
+          set -e
+          cat build/tcc-bad.log
+          if [ "$BAD_STATUS" -eq 0 ]; then
+            echo "error: bad.c should not compile" >&2
+            exit 1
+          fi
+          grep -E "bad.c:[0-9]+: error:" build/tcc-bad.log
+          if [ -e build/tcc-bad.dylib ]; then
+            echo "error: bad.c produced a dylib" >&2
+            exit 1
+          fi
 
       - name: Build sample dylib (ad-hoc or signed with repo secret)
         id: sample
@@ -117,6 +147,12 @@ jobs:
           bash -n scripts/build.sh scripts/build_zsign.sh scripts/build_tcc.sh sample/build_sample.sh
           ls -l build/KTerm.ipa build/hello.dylib
           test -f build/KTerm.app/Assets.car
+          test -f build/KTerm.app/tcc/include/libtcc.h
+          test -f build/KTerm.app/tcc/include/stdio.h
+          test -f build/KTerm.app/tcc/libtcc1.a
+          test -f build/KTerm.app/tcc/runmain.o
+          test -f build/KTerm.app/tcc/libc.tbd
+          du -sh build/KTerm.app build/KTerm.ipa
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' build/KTerm.app/Info.plist
           ls -l build/KTerm.app/Assets.car
           unzip -l build/KTerm.ipa
