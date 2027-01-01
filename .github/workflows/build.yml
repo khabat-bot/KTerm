@@ -42,7 +42,7 @@ jobs:
           path: |
             .build-cache/tcc/ios
             .build-cache/tcc/host
-          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch', 'app/KTerm/tcc_include/*.h') }}
+          key: kterm-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch', 'app/KTerm/tcc_include/*.h', 'app/KTerm/tcc_include/sys/*.h') }}
           restore-keys: |
             kterm-tcc-${{ runner.os }}-
 
@@ -103,10 +103,17 @@ jobs:
             exit 1
           fi
           grep -E "bad.c:[0-9]+: error:" build/tcc-bad.log
+          grep -F "cc: hint:" build/tcc-bad.log
           if [ -e build/tcc-bad.dylib ]; then
             echo "error: bad.c produced a dylib" >&2
             exit 1
           fi
+          build/tcc-api-test sample/tcc/real_example.c build/tcc-api-real.dylib "$PWD/$TCC_DIR"
+          file build/tcc-api-real.dylib | grep -E "Mach-O 64-bit.*arm64"
+          xcrun vtool -show-build build/tcc-api-real.dylib | grep -E "platform IOS|minos 16.0"
+          otool -L build/tcc-api-real.dylib | grep libSystem
+          xcrun nm -u build/tcc-api-real.dylib | grep -E "_malloc|_snprintf|_qsort|_sqrt"
+          xcrun nm -gU build/tcc-api-real.dylib | grep kterm_main
 
       - name: Build sample dylib (ad-hoc or signed with repo secret)
         id: sample
@@ -150,6 +157,14 @@ jobs:
           test -f build/KTerm.app/Assets.car
           test -f build/KTerm.app/tcc/include/libtcc.h
           test -f build/KTerm.app/tcc/include/stdio.h
+          test -f build/KTerm.app/tcc/include/stdint.h
+          test -f build/KTerm.app/tcc/include/limits.h
+          test -f build/KTerm.app/tcc/include/math.h
+          test -f build/KTerm.app/tcc/include/time.h
+          test -f build/KTerm.app/tcc/include/errno.h
+          test -f build/KTerm.app/tcc/include/assert.h
+          test -f build/KTerm.app/tcc/include/sys/types.h
+          test -f build/KTerm.app/tcc/include/sys/stat.h
           test -f build/KTerm.app/tcc/libtcc1.a
           test -f build/KTerm.app/tcc/runmain.o
           test -f build/KTerm.app/tcc/libc.tbd
