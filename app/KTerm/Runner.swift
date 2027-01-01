@@ -410,6 +410,11 @@ final class ConsoleModel {
     private var lookupActive = false
     private var kmBusy = false
     private var ipaBusy = false
+    private var fastfetchColorBlocks = false
+
+    // fastfetch's Colors module uses background color blocks without SGR blink
+    // on iOS, so let the terminal blink that palette row itself.
+    var blinksFastfetchColorBlocks: Bool { fastfetchColorBlocks }
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -1471,6 +1476,7 @@ final class ConsoleModel {
 
     private func startProgram(url: URL, argv: [String]) {
         let fileName = url.lastPathComponent
+        fastfetchColorBlocks = fileName.lowercased() == "fastfetch"
         runStarting = true
         isRunning = true
         session = nil
@@ -1948,6 +1954,7 @@ final class ConsoleModel {
         session?.closeStdinIfNeeded()
         session = nil
         isRunning = false
+        fastfetchColorBlocks = false
         onRunningChange?(false)
     }
 

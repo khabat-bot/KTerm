@@ -63,6 +63,7 @@ final class IpaLauncher: NSObject {
     private var prepared: PreparedGuestApp?
     private var onClose: (() -> Void)?
     private var overlayWindow: UIWindow?
+    private var hostWindow: UIWindow?
     private var backgroundObserver: NSObjectProtocol?
 
     private override init() { super.init() }
@@ -161,6 +162,7 @@ final class IpaLauncher: NSObject {
         }
         self.prepared = prepared
         self.onClose = onClose
+        self.hostWindow = SceneDelegate.current?.window
 
         var errorBuffer = [CChar](repeating: 0, count: 1024)
         let activateResult: Int32 = prepared.executableURL.path.withCString { execC in
@@ -257,15 +259,16 @@ final class IpaLauncher: NSObject {
             NotificationCenter.default.removeObserver(observer)
             backgroundObserver = nil
         }
-        overlayWindow?.isHidden = true
-
         // Bring the terminal window back before stopping guest code, so the
-        // scene always has a visible host window.
-        if let window = SceneDelegate.current?.window {
+        // scene always has a visible key window.
+        if let window = hostWindow ?? SceneDelegate.current?.window {
             window.isHidden = false
-            window.makeKeyAndVisible()
+            if UIApplication.shared.applicationState == .active {
+                window.makeKeyAndVisible()
+            }
         }
         kterm_guest_ui_stop()
+        overlayWindow?.isHidden = true
         kterm_guest_hooks_deactivate()
         prepared = nil
         let callback = onClose
@@ -335,8 +338,9 @@ final class IpaLauncher: NSObject {
     }
 
     private func focusTerminal() {
-        guard let window = SceneDelegate.current?.window else { return }
+        guard let window = hostWindow ?? SceneDelegate.current?.window else { return }
         window.isHidden = false
+        guard UIApplication.shared.applicationState == .active else { return }
         window.makeKeyAndVisible()
         if let rootView = window.rootViewController?.view, let textView = findTextView(in: rootView) {
             textView.becomeFirstResponder()

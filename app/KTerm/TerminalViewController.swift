@@ -198,7 +198,8 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor
+        defaultBackground: UIColor,
+        blinkColorBlocks: Bool
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let combined = pending + text
@@ -262,13 +263,17 @@ private final class TerminalAnsiRenderer {
                 }
                 let plain = String(combined[index..<plainEnd])
                 if !plain.isEmpty {
+                    let blockGlyphs: Set<Character> = ["█", "●", "◆", "▲", "■", "★"]
+                    let hasBlockGlyph = plain.contains { blockGlyphs.contains($0) }
+                    let forceBlink = blinkColorBlocks && (style.background != nil || hasBlockGlyph)
                     result.append(NSAttributedString(
                         string: plain,
                         attributes: makeAttributes(
                             regularFont: regularFont,
                             boldFont: boldFont,
                             defaultForeground: defaultForeground,
-                            defaultBackground: defaultBackground
+                            defaultBackground: defaultBackground,
+                            forceBlink: forceBlink
                         )
                     ))
                 }
@@ -409,7 +414,8 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor
+        defaultBackground: UIColor,
+        forceBlink: Bool
     ) -> [NSAttributedString.Key: Any] {
         var foreground = style.foreground ?? defaultForeground
         var background = style.background
@@ -438,7 +444,7 @@ private final class TerminalAnsiRenderer {
         if style.strikethrough {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
-        if style.blink {
+        if style.blink || forceBlink {
             attributes[kTerminalBlinkAttribute] = TerminalBlinkState(
                 foreground: foreground,
                 background: background,
@@ -929,6 +935,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
             textView.layoutManager.invalidateDisplay(forCharacterRange: clamped)
         }
+        textView.setNeedsDisplay()
     }
 
     // MARK: - Completion display
@@ -1137,7 +1144,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 regularFont: bodyFont,
                 boldFont: promptFont,
                 defaultForeground: outputColor,
-                defaultBackground: background
+                defaultBackground: background,
+                blinkColorBlocks: model.blinksFastfetchColorBlocks
             )
         }
     }
