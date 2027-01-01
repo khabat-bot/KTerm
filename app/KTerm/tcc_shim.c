@@ -88,6 +88,22 @@ static void copyCapture(TccCapture *capture, char *message, size_t messageLen)
     message[n] = '\0';
 }
 
+static void appendMessage(char *message, size_t messageLen, const char *text)
+{
+    if (message == NULL || messageLen == 0 || text == NULL) {
+        return;
+    }
+    size_t current = strlen(message);
+    size_t add = strlen(text);
+    if (current + add >= messageLen) {
+        add = messageLen - 1 - current;
+    }
+    if (add > 0) {
+        memcpy(message + current, text, add);
+        message[current + add] = '\0';
+    }
+}
+
 // Compile sourcePath into outputPath as an arm64 iOS dylib.
 // tccDir is the bundled tcc folder (with include/, libc.tbd, libtcc1.a).
 // message receives all compiler warnings and errors (file:line: error: ...).
@@ -169,6 +185,13 @@ int kterm_tcc_compile(const char *sourcePath, const char *outputPath, const char
             copyCapture(&capture, message, messageLen);
         } else {
             setMessage(message, messageLen, "cc: compile failed.\n");
+        }
+        if (capture.buffer != NULL && strstr(capture.buffer, "undefined symbol") != NULL) {
+            appendMessage(message, messageLen,
+                "cc: hint: a function or variable is missing. Check its name, or use a function that iOS libSystem has.\n");
+        } else {
+            appendMessage(message, messageLen,
+                "cc: hint: check the file and line above, fix the code, and run cc again.\n");
         }
         result = 1;
     } else {

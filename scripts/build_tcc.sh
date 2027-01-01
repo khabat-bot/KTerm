@@ -26,8 +26,8 @@ if [ -f "$OUT/BUILD.txt" ] && [ "$(cat "$OUT/BUILD.txt")" = "$TCC_COMMIT" ] \
    && [ -x "$OUT/tcc" ] && [ -x "$OUT/tcc-ios-target" ] \
    && [ -f "$OUT/libtcc.a" ] && [ -f "$OUT/libtcc1.a" ] \
    && [ -f "$OUT/libtcc-host.a" ] && [ -f "$OUT/include/libtcc.h" ] \
-   && [ -f "$OUT/headers/libtcc.h" ] && [ -f "$OUT/runmain.o" ] \
-   && [ -f "$OUT/libc.tbd" ]; then
+   && [ -f "$OUT/headers/libtcc.h" ] && [ -f "$OUT/include/sys/stat.h" ] \
+   && [ -f "$OUT/runmain.o" ] && [ -f "$OUT/libc.tbd" ]; then
   echo "==> Using cached tcc ($OUT)"
   exit 0
 fi
@@ -44,7 +44,7 @@ HOST_CC="$(xcrun --sdk macosx -f clang)"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 rm -rf "$OUT" "$HOST" "$WORK" "$SRC"
-mkdir -p "$OUT/include" "$OUT/headers" "$HOST" "$WORK" "$TCC_ROOT"
+mkdir -p "$OUT/include/sys" "$OUT/headers" "$HOST" "$WORK" "$TCC_ROOT"
 
 echo "==> Fetching tinycc $TCC_COMMIT"
 git clone -q --no-checkout "$TCC_URL" "$SRC"
@@ -66,6 +66,10 @@ cp "$SRC/libtcc.h" "$OUT/include/libtcc.h"
 cp "$SRC/libtcc.h" "$OUT/headers/libtcc.h"
 if [ -d "$ROOT/app/KTerm/tcc_include" ]; then
   cp "$ROOT/app/KTerm/tcc_include/"*.h "$OUT/include/"
+  if [ -d "$ROOT/app/KTerm/tcc_include/sys" ]; then
+    mkdir -p "$OUT/include/sys"
+    cp "$ROOT/app/KTerm/tcc_include/sys/"*.h "$OUT/include/sys/"
+  fi
 fi
 
 echo "==> Preparing the arm64 iOS target build"
@@ -89,7 +93,8 @@ cat > "$IOS_SRC/config.h" <<EOF
 EOF
 
 # Minimal libSystem stub so -lc resolves to /usr/lib/libSystem.B.dylib.
-# The listed symbols cover the small bundled KTerm libc headers.
+# Only symbols that exist in iOS libSystem are listed. system() is not listed
+# because iOS blocks it.
 cat > "$OUT/libc.tbd" <<'EOF'
 --- !tapi-tbd
 tbd-version: 4
@@ -98,7 +103,7 @@ install-name: '/usr/lib/libSystem.B.dylib'
 current-version: 1344
 exports:
   - targets: [ arm64-ios ]
-    symbols: [ _puts, _printf, _fprintf, _sprintf, _snprintf, _putchar, _fflush, _fgets, _fopen, _fclose, _fwrite, _fread, _stdin, _stdout, _stderr, _strlen, _strcmp, _strncmp, _strcpy, _strncpy, _strcat, _strchr, _strstr, _memcpy, _memmove, _memset, _memcmp, _malloc, _calloc, _realloc, _free, _exit, _atoi, _strtol, _abs ]
+    symbols: [ _puts, _printf, _fprintf, _sprintf, _snprintf, _vprintf, _vfprintf, _vsprintf, _vsnprintf, _fputs, _putchar, _fputc, _getchar, _fgetc, _ungetc, _fgets, _fflush, _fopen, _fdopen, _fclose, _fread, _fwrite, _fseek, _ftell, _rewind, _feof, _ferror, _clearerr, _perror, _remove, _rename, _setvbuf, _stdin, _stdout, _stderr, _malloc, _calloc, _realloc, _free, _exit, __exit, _abort, _atexit, _atoi, _atol, _atoll, _atof, _strtol, _strtoul, _strtoll, _strtoull, _strtod, _strtof, _abs, _labs, _llabs, _getenv, _rand, _srand, _qsort, _bsearch, _strlen, _strerror, _strcmp, _strncmp, _strcasecmp, _strncasecmp, _strcpy, _strncpy, _strcat, _strncat, _strchr, _strrchr, _strstr, _strpbrk, _strspn, _strcspn, _strtok, _strdup, _strndup, _memchr, _memcpy, _memmove, _memset, _memcmp, _isalnum, _isalpha, _isblank, _iscntrl, _isdigit, _isgraph, _islower, _isprint, _ispunct, _isspace, _isupper, _isxdigit, _tolower, _toupper, _sqrt, _sqrtf, _pow, _powf, _fabs, _fabsf, _floor, _floorf, _ceil, _ceilf, _round, _roundf, _trunc, _truncf, _fmod, _fmodf, _sin, _sinf, _cos, _cosf, _tan, _tanf, _asin, _acos, _atan, _atan2, _sinh, _cosh, _tanh, _exp, _expf, _log, _logf, _log10, _log10f, _log2, _ldexp, _frexp, _modf, _hypot, _cbrt, _copysign, _fmin, _fmax, _time, _clock, _difftime, _mktime, _localtime, _gmtime, _localtime_r, _gmtime_r, _asctime, _ctime, _strftime, _clock_gettime, _nanosleep, ___error, _access, _chdir, _close, _dup, _dup2, _read, _write, _lseek, _unlink, _rmdir, _isatty, _getpid, _getuid, _geteuid, _getgid, _getegid, _getcwd, _fsync, _ftruncate, _sleep, _usleep, _open, _fcntl, _stat$INODE64, _lstat$INODE64, _fstat$INODE64, _mkdir, _chmod, _fchmod, ___assert_rtn, _imaxabs, _strtoimax, _strtoumax ]
 ...
 EOF
 

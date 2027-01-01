@@ -93,10 +93,11 @@ echo "==> Copying tcc runtime files into the app bundle"
 TCC_APP="$APP/tcc"
 rm -rf "$TCC_APP"
 mkdir -p "$TCC_APP/include"
-cp "$TCC_OUT/include/"*.h "$TCC_APP/include/"
+cp -R "$TCC_OUT/include/." "$TCC_APP/include/"
 cp "$TCC_OUT/libtcc1.a" "$TCC_OUT/runmain.o" "$TCC_OUT/libc.tbd" "$TCC_APP/"
 
 if [ ! -f "$TCC_APP/include/libtcc.h" ] || [ ! -f "$TCC_APP/include/stdio.h" ] \
+   || [ ! -f "$TCC_APP/include/sys/stat.h" ] \
    || [ ! -f "$TCC_APP/libtcc1.a" ] || [ ! -f "$TCC_APP/runmain.o" ] \
    || [ ! -f "$TCC_APP/libc.tbd" ]; then
   echo "error: tcc runtime files are missing from $TCC_APP" >&2
