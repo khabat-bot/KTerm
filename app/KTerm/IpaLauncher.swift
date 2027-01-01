@@ -243,7 +243,11 @@ final class IpaLauncher: NSObject {
     }
 
     @objc private func closeButtonTapped() {
-        closeGuest()
+        // Tear down the overlay only after this touch finishes dispatching, so
+        // the button and its window stay alive until UIKit releases the touch.
+        DispatchQueue.main.async { [weak self] in
+            self?.closeGuest()
+        }
     }
 
     func closeGuest() {

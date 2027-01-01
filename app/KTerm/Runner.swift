@@ -40,6 +40,9 @@ private func kterm_open_output_pty(
 @_silgen_name("kterm_set_pty_size")
 private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
+@_silgen_name("kterm_program_force_tty")
+private func kterm_program_force_tty(_ imageHeader: UnsafeRawPointer?) -> Int32
+
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
 
@@ -622,7 +625,11 @@ final class ConsoleModel {
         var directory = shell.currentDirectory
         var namePrefix = prefix
         var directoryPrefix = ""
-        if let slash = prefix.lastIndex(of: "/") {
+        if prefix == "~" {
+            directory = docs
+            namePrefix = ""
+            directoryPrefix = "~/"
+        } else if let slash = prefix.lastIndex(of: "/") {
             let dirPart = String(prefix[..<slash])
             namePrefix = String(prefix[prefix.index(after: slash)...])
             directoryPrefix = dirPart + "/"
@@ -645,7 +652,7 @@ final class ConsoleModel {
                     directory = docs.appendingPathComponent(relative).standardizedFileURL
                 }
             } else {
-                directory = shell.currentDirectory.appendingPathComponent(dirPart).standardizedFileURL
+                directory = completionDirectory(relativeTo: shell.currentDirectory, appending: dirPart, documents: docs)
             }
             let docsPath = docs.path
             guard directory.path == docsPath || directory.path.hasPrefix(docsPath + "/") else { return [] }
@@ -671,6 +678,29 @@ final class ConsoleModel {
             }
         }
         return results.sorted()
+    }
+
+    private func completionDirectory(relativeTo base: URL, appending relative: String, documents: URL) -> URL {
+        let docsPath = documents.path
+        var stack: [String] = []
+        if base.path.hasPrefix(docsPath + "/") {
+            stack = base.path.dropFirst(docsPath.count + 1)
+                .split(separator: "/")
+                .map(String.init)
+        }
+        for component in relative.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(String(component))
+        }
+        var url = documents
+        for component in stack {
+            url.appendPathComponent(component)
+        }
+        return url.standardizedFileURL
     }
 
     // MARK: - Commands
@@ -1559,6 +1589,7 @@ final class ConsoleModel {
         }
 
         let entry: EntryFunction
+        var programHeader: UnsafeRawPointer?
         if loadedAsExecutable {
             guard let offset = entryOffset,
                   let base = loadedImageBase(handle: handle, loadPath: loadPath, fileName: fileName, firstNewIndex: imageCountBefore) else {
@@ -1569,6 +1600,7 @@ final class ConsoleModel {
                 }
                 return
             }
+            programHeader = base
             entry = unsafeBitCast(base.advanced(by: Int(offset)), to: EntryFunction.self)
         } else {
             guard let symbol = dlsym(handle, programEntrySymbolName) else {
@@ -1598,7 +1630,8 @@ final class ConsoleModel {
         var outputRead: Int32 = -1
         var outputWrite: Int32 = -1
         let terminalSize = self.currentTerminalSize()
-        if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
+        let usingPty = kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) == 0
+        if !usingPty {
             if let fallback = makePipe() {
                 outputRead = fallback.read
                 outputWrite = fallback.write
@@ -1671,8 +1704,18 @@ final class ConsoleModel {
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
 
+        if !usingPty, let programHeader = programHeader {
+            _ = kterm_program_force_tty(programHeader)
+        }
+        let savedNoColor = getenv("NO_COLOR").map { String(cString: $0) }
+        _ = unsetenv("NO_COLOR")
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+        if let savedNoColor = savedNoColor {
+            savedNoColor.withCString { _ = setenv("NO_COLOR", $0, 1) }
+        } else {
+            _ = unsetenv("NO_COLOR")
+        }
 
         for pointer in cArgs {
             if let pointer = pointer {
@@ -1835,8 +1878,15 @@ final class ConsoleModel {
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
 
+        let savedNoColor = getenv("NO_COLOR").map { String(cString: $0) }
+        _ = unsetenv("NO_COLOR")
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+        if let savedNoColor = savedNoColor {
+            savedNoColor.withCString { _ = setenv("NO_COLOR", $0, 1) }
+        } else {
+            _ = unsetenv("NO_COLOR")
+        }
 
         for pointer in cArgs {
             if let pointer = pointer {

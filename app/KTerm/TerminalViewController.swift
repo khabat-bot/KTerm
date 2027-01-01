@@ -1987,7 +1987,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         let text = currentInputText()
         let context = completionContext(for: text)
-        if context.isFirstWord {
+        if context.isFirstWord && !isPathCompletion(context.prefix) {
             let typed = context.prefix.lowercased()
             let matches = commandNames.filter { $0.hasPrefix(typed) }.sorted()
             guard !matches.isEmpty else {
@@ -2025,6 +2025,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             model.showSystemLine(matches.joined(separator: "  "))
         }
         ensureFirstResponder()
+    }
+
+    private func isPathCompletion(_ prefix: String) -> Bool {
+        prefix.hasPrefix("./")
+            || prefix.hasPrefix("../")
+            || prefix.hasPrefix("/")
+            || prefix.hasPrefix("~")
+            || prefix.contains("/")
     }
 
     private func completionContext(for text: String) -> CompletionContext {

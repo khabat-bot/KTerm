@@ -1,5 +1,7 @@
 #include "crash_guard.h"
+#include "litehook.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -73,13 +75,25 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) 
      * even when the pty is usable, so try to open the slave regardless. */
     grantpt(master);
     unlockpt(master);
+    char fallbackName[128];
     const char *name = ptsname(master);
+    if (name == NULL) {
+#ifdef TIOCPTYGNAME
+        memset(fallbackName, 0, sizeof(fallbackName));
+        if (ioctl(master, TIOCPTYGNAME, fallbackName) == 0 && fallbackName[0] != '\0') {
+            name = fallbackName;
+        }
+#endif
+    }
     if (name == NULL) {
         close(master);
         return -1;
     }
     int slave = open(name, O_RDWR | O_NOCTTY);
-    if (slave < 0) {
+    if (slave < 0 || !isatty(slave)) {
+        if (slave >= 0) {
+            close(slave);
+        }
         close(master);
         return -1;
     }
@@ -95,6 +109,34 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) 
     kterm_set_pty_size(slave, rows, columns);
     *masterOut = master;
     *slaveOut = slave;
+    return 0;
+}
+
+static int (*g_real_isatty)(int) = NULL;
+
+static int kterm_program_isatty(int fd) {
+    if (fd >= 0 && fd <= 2) {
+        return 1;
+    }
+    if (g_real_isatty == NULL) {
+        g_real_isatty = (int (*)(int))dlsym(RTLD_DEFAULT, "isatty");
+    }
+    return g_real_isatty ? g_real_isatty(fd) : 0;
+}
+
+int kterm_program_force_tty(const void *imageHeader) {
+    if (imageHeader == NULL) {
+        return -1;
+    }
+    void *realIsatty = dlsym(RTLD_DEFAULT, "isatty");
+    if (realIsatty == NULL) {
+        return -1;
+    }
+    if (g_real_isatty == NULL) {
+        g_real_isatty = (int (*)(int))realIsatty;
+    }
+    litehook_rebind_symbol((const mach_header_u *)imageHeader, realIsatty,
+                           (void *)kterm_program_isatty, NULL);
     return 0;
 }
 
