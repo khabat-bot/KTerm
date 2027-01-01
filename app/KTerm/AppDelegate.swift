@@ -37,7 +37,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private let starterReadme = """
     KTerm
 
-    Put compiled arm64 iOS dylibs in this folder (Documents). Then type ls in KTerm to see them.
+    Put arm64 iOS programs in Documents/bin, or compile C files with cc.
+    Then type ls in KTerm to see them.
 
     Commands in KTerm:
       help          show the command list
@@ -62,7 +63,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
       nslookup <host>
                     look up the IP address of a host name
       host <host>   same as nslookup
-      run <name>    load <current folder>/<name> (adds .dylib if missing) and run it
+      ./name [args] run a program in the current folder
+      <name> [args] run a program from Documents/bin
+      run <name>    load <current folder>/<name>.dylib and call kterm_main
+      cc <file.c> [-o name]
+                    compile a C file to a program in the current folder (does not run it)
       cert          show the signing certificate status
       cert import <file.p12> [password]
                     import your Apple ID certificate into KTerm
@@ -72,18 +77,24 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     Files stay inside Documents. Put quotes around names with spaces.
     While ping runs, type stop or press Ctrl-C to stop it.
 
-    Run a dylib:
-      1. Copy a dylib here, for example hello.dylib.
-      2. Type: run hello.dylib
-      The dylib must be arm64 iOS code and export the symbol kterm_main.
+    Run a program:
+      1. Make a bin folder in KTerm: mkdir bin
+      2. Copy an arm64 iOS command line program into Documents/bin/fastfetch.
+      3. Type: fastfetch --logo none
+      If nothing matches, KTerm prints: not found
+
+    Compile C:
+      edit hello.c
+      cc hello.c
+      ./hello
+      A plain int main(int argc, char **argv) works.
 
     Add your signing certificate:
-      The dylib must be signed with the Apple ID certificate that SideStore used
-      to sign KTerm. Unsigned and ad-hoc signed dylibs will not load.
+      Programs and dylibs must be signed with the Apple ID certificate that SideStore
+      used to sign KTerm. Unsigned and ad-hoc signed files will not load.
       1. Get the .p12 file and password for that certificate.
       2. Copy the .p12 into this folder.
       3. Type: cert import yourcert.p12 yourpassword
-      4. Type: run hello.dylib
-      KTerm signs a copy on this phone and loads that copy.
+      4. Run the program again. KTerm signs a copy on this phone and loads that copy.
     """
 }

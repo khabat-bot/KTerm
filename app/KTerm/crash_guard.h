@@ -23,6 +23,10 @@ void kterm_interrupt_program(void);
 /* Forget a pending interrupt request that was not used. */
 void kterm_clear_pending_interrupt(void);
 
+/* Opens a pseudo terminal pair for a program's stdout and stderr, so programs
+ * see a terminal and emit colors. Returns 0 on success and writes the fds. */
+int kterm_open_output_pty(int *masterOut, int *slaveOut);
+
 #ifdef __cplusplus
 }
 #endif

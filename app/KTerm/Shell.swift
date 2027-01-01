@@ -298,6 +298,36 @@ final class Shell {
         FileManager.default.fileExists(atPath: url.path)
     }
 
+    // MARK: - Program lookup
+
+    // True when the word is a KTerm built-in shell command.
+    func isBuiltinCommand(_ word: String) -> Bool {
+        Shell.shellCommands.contains(word.lowercased())
+    }
+
+    // A bare name runs from Documents/bin. "./name" runs from the current folder.
+    // Returns nil when nothing matches or the path is outside Documents.
+    func executableURL(forCommand word: String) -> URL? {
+        guard !word.isEmpty else { return nil }
+        let candidate: URL?
+        if word.hasPrefix("./") {
+            let raw = String(word.dropFirst(2))
+            guard !raw.isEmpty else { return nil }
+            candidate = resolve(raw)
+        } else if !word.contains("/") {
+            let bin = documentsURL.appendingPathComponent("bin", isDirectory: true)
+            candidate = bin.appendingPathComponent(word).standardizedFileURL
+        } else {
+            candidate = nil
+        }
+        guard let url = candidate else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        return url
+    }
+
     private func writeText(_ text: String, to url: URL, append: Bool) -> String? {
         let fm = FileManager.default
         if isDirectory(url) {
@@ -1264,11 +1294,13 @@ final class Shell {
         for raw in args {
             let name = raw.lowercased()
             if Shell.shellCommands.contains(name) {
-                output += "\(raw): KTerm built-in. KTerm has only built-in commands, no external programs.\n"
+                output += "\(raw): KTerm built-in command.\n"
             } else if Shell.appCommands.contains(name) {
-                output += "\(raw): KTerm command. KTerm has only built-in commands, no external programs.\n"
+                output += "\(raw): KTerm command.\n"
+            } else if let url = executableURL(forCommand: raw) {
+                output += "\(raw): \(url.path)\n"
             } else {
-                output += "\(raw): not found. KTerm has only built-in commands, no external programs.\n"
+                output += "\(raw): not found\n"
             }
         }
         return .ok(output)

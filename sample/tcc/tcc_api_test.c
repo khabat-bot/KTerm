@@ -7,7 +7,7 @@ extern int kterm_tcc_compile(const char *sourcePath, const char *outputPath, con
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        fprintf(stderr, "usage: %s <source.c> <output.dylib> <tcc-dir>\n", argv[0]);
+        fprintf(stderr, "usage: %s <source.c> <output> <tcc-dir>\n", argv[0]);
         return 2;
     }
     char message[65536];

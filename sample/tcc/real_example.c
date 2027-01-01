@@ -28,7 +28,7 @@ static int compare_int(const void *a, const void *b)
     return 0;
 }
 
-int kterm_main(int argc, char **argv)
+int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;

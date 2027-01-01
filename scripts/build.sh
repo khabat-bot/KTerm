@@ -75,6 +75,8 @@ echo "==> Compiling Swift app"
   -o "$APP/$APP_NAME" \
   "$ROOT/app/KTerm/AppDelegate.swift" \
   "$ROOT/app/KTerm/Runner.swift" \
+  "$ROOT/app/KTerm/MachOProgram.swift" \
+  "$ROOT/app/KTerm/AnsiText.swift" \
   "$ROOT/app/KTerm/ZSigner.swift" \
   "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \

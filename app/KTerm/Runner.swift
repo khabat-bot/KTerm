@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import MachO
 
 enum TerminalOutputStyle {
     case normal
@@ -28,7 +29,14 @@ private func kterm_interrupt_program()
 @_silgen_name("kterm_clear_pending_interrupt")
 private func kterm_clear_pending_interrupt()
 
+@_silgen_name("kterm_open_output_pty")
+private func kterm_open_output_pty(
+    _ masterOut: UnsafeMutablePointer<Int32>?,
+    _ slaveOut: UnsafeMutablePointer<Int32>?
+) -> Int32
+
 private let entrySymbolName = "kterm_main"
+private let programEntrySymbolName = "main"
 
 private let codeSignatureGetTaskAllow: UInt32 = 0x00000004
 private let codeSignatureDebugged: UInt32 = 0x10000000
@@ -70,6 +78,41 @@ private func signalName(_ sig: Int32) -> String {
     }
 }
 
+// Split a byte chunk into text and an incomplete trailing UTF-8 sequence.
+private func splitIncompleteUTF8(_ bytes: [UInt8]) -> (text: String, rest: [UInt8]) {
+    guard !bytes.isEmpty else { return ("", []) }
+    var lead = bytes.count - 1
+    while lead >= 0 && (bytes[lead] & 0xC0) == 0x80 {
+        lead -= 1
+    }
+    if lead < 0 {
+        if bytes.count < 4 {
+            return ("", bytes)
+        }
+        return (String(decoding: bytes, as: UTF8.self), [])
+    }
+    let first = bytes[lead]
+    let needed: Int
+    if first < 0x80 {
+        needed = 1
+    } else if (first & 0xE0) == 0xC0 {
+        needed = 2
+    } else if (first & 0xF0) == 0xE0 {
+        needed = 3
+    } else if (first & 0xF8) == 0xF0 {
+        needed = 4
+    } else {
+        needed = 1
+    }
+    let available = bytes.count - lead
+    if needed > available && available < 4 {
+        let prefix = Array(bytes[0..<lead])
+        let rest = Array(bytes[lead...])
+        return (String(decoding: prefix, as: UTF8.self), rest)
+    }
+    return (String(decoding: bytes, as: UTF8.self), [])
+}
+
 private final class Session {
     private let lock = NSLock()
     private var stdinFd: Int32
@@ -103,17 +146,30 @@ private final class Session {
     func startReader(onText: @escaping (String) -> Void) {
         Thread.detachNewThread { [self] in
             var buffer = [UInt8](repeating: 0, count: 4096)
+            var pending: [UInt8] = []
             while true {
                 let count = read(stdoutFd, &buffer, buffer.count)
                 if count > 0 {
-                    let text = String(decoding: buffer[0..<count], as: UTF8.self)
-                    DispatchQueue.main.async {
-                        onText(text)
+                    pending.append(contentsOf: buffer[0..<count])
+                    let split = splitIncompleteUTF8(pending)
+                    pending = split.rest
+                    if !split.text.isEmpty {
+                        DispatchQueue.main.async {
+                            onText(split.text)
+                        }
                     }
                 } else if count < 0 && errno == EINTR {
                     continue
                 } else {
                     break
+                }
+            }
+            if !pending.isEmpty {
+                let text = String(decoding: pending, as: UTF8.self)
+                if !text.isEmpty {
+                    DispatchQueue.main.async {
+                        onText(text)
+                    }
                 }
             }
             close(stdoutFd)
@@ -355,7 +411,7 @@ final class ConsoleModel {
         var text = "KTerm 0.2.0\n"
         text += describeFlags(flags) + "\n\n"
         text += "Type help for commands. The current folder is Documents.\n"
-        text += "Put compiled arm64 dylibs in Documents (Files app > On My iPhone > KTerm).\n\n"
+        text += "Put arm64 programs in Documents/bin, or compile C with cc (Files app > On My iPhone > KTerm).\n\n"
         emit(text)
         onPromptChange?()
     }
@@ -432,8 +488,24 @@ final class ConsoleModel {
         case "nslookup", "host":
             lookupCommand(name: command, tokens: rest)
         default:
-            let result = shell.runBuiltinResult(command: command, tokens: rest)
-            emit(result.output, style: result.isError ? .error : .normal)
+            if shell.isBuiltinCommand(command) {
+                let result = shell.runBuiltinResult(command: command, tokens: rest)
+                emit(result.output, style: result.isError ? .error : .normal)
+            } else if let programURL = shell.executableURL(forCommand: commandWord) {
+                var arguments: [String] = []
+                for token in rest {
+                    switch token {
+                    case .word(let word):
+                        arguments.append(word)
+                    case .redirect(_):
+                        emitErrorLine("\(commandWord): redirect (>) is not supported here.")
+                        return
+                    }
+                }
+                startProgram(url: programURL, argv: [commandWord] + arguments)
+            } else {
+                emitErrorLine("not found")
+            }
         }
     }
 
@@ -555,7 +627,7 @@ final class ConsoleModel {
         } else if let problem = signer.identityProblem() {
             certLine = "Your imported signing certificate does not work for this install: \(problem) Type cert for details, or cert clear and cert import <file.p12> <password> with the certificate SideStore used to sign this install."
         } else {
-            certLine = "Your signing certificate is imported. KTerm signs dylibs on this phone before it loads them."
+            certLine = "Your signing certificate is imported. KTerm signs programs and dylibs on this phone before it loads them."
         }
         return """
         Commands:
@@ -608,12 +680,14 @@ final class ConsoleModel {
           nslookup <host>
                         look up the IP address of a host name
           host <host>   same as nslookup
-          run <name>    load <current folder>/<name> (adds .dylib if missing) and run \(entrySymbolName)
+          ./name [args] run a program file in the current folder
+          <name> [args] run a program from Documents/bin when a file with that name exists
+          run <name>    load <current folder>/<name>.dylib and call \(entrySymbolName)
           probe         copy the bundled clang-built probe dylib here and run it with the same signer
           cc <file.c> [-o name]
-                        compile a C file to a dylib in the current folder with the built-in
-                        tcc compiler (default name: source name + .dylib), then run it
-                        like run. Errors show file and line and leave no dylib.
+                        compile a C file to a program in the current folder with the built-in
+                        tcc compiler (default name: source name without .c), without running it.
+                        Run it with ./name. Plain int main(int argc, char **argv) works.
           cert          show the signing certificate status
           cert import <file.p12> [password]
                         import your Apple ID certificate into KTerm
@@ -635,12 +709,13 @@ final class ConsoleModel {
         cannot send ICMP packets.
 
         For cc, the C file must be inside Documents and define:
-          int \(entrySymbolName)(int argc, char **argv)
+          int main(int argc, char **argv)
         The app has bundled tcc headers in tcc/include, including stdio.h,
         string.h, stdlib.h, math.h, and sys/stat.h.
 
         While a program runs, each line you send goes to its stdin. Type :eof to close stdin.
-        The dylib must be arm64 iOS code and export the symbol \(entrySymbolName).
+        Prebuilt arm64 iOS programs are loaded as a dylib and entered at LC_MAIN.
+        Legacy dylibs for run must export \(entrySymbolName).
         stdout and stderr are captured live. The exit code is shown when it ends.
 
         \(certLine)
@@ -1154,13 +1229,10 @@ final class ConsoleModel {
         }
 
         let baseName = sourceURL.deletingPathExtension().lastPathComponent
-        var chosenName = outputName ?? (baseName + ".dylib")
+        let chosenName = outputName ?? baseName
         if chosenName.isEmpty || chosenName == "." || chosenName == ".." || chosenName.contains("/") {
             emitLine("cc: output name must be a file name in the current folder, without /: \(chosenName)")
             return
-        }
-        if !chosenName.hasSuffix(".dylib") {
-            chosenName += ".dylib"
         }
         guard let outputURL = resolveCCPath(chosenName) else {
             emitLine("cc: path is outside Documents: \(chosenName)")
@@ -1209,11 +1281,299 @@ final class ConsoleModel {
             }
         }
         if !result.ok {
-            emitLine("cc: compile failed. No dylib was produced.")
+            emitLine("cc: compile failed. No program was produced.")
             return
         }
         emitLine("cc: built \(chosenName)")
-        startRun(name: chosenName)
+    }
+
+
+    // MARK: - Program run
+
+    private func startProgram(url: URL, argv: [String]) {
+        let fileName = url.lastPathComponent
+        runStarting = true
+        isRunning = true
+        session = nil
+        onRunningChange?(true)
+        let path = url.path
+
+        Thread.detachNewThread { [weak self] in
+            self?.runProgramOnBackground(originalPath: path, fileName: fileName, argv: argv)
+        }
+    }
+
+    private func loadedImageBase(
+        handle: UnsafeMutableRawPointer,
+        loadPath: String,
+        fileName: String,
+        firstNewIndex: UInt32
+    ) -> UnsafeRawPointer? {
+        let count = _dyld_image_count()
+        let target = URL(fileURLWithPath: loadPath).standardizedFileURL.path
+        let targetResolved = URL(fileURLWithPath: loadPath).resolvingSymlinksInPath().standardizedFileURL.path
+
+        func match(_ index: UInt32) -> UnsafeRawPointer? {
+            guard let header = _dyld_get_image_header(index) else { return nil }
+            guard let nameC = _dyld_get_image_name(index) else { return nil }
+            let name = String(cString: nameC)
+            let normalized = URL(fileURLWithPath: name).standardizedFileURL.path
+            let resolved = URL(fileURLWithPath: name).resolvingSymlinksInPath().standardizedFileURL.path
+            if name == loadPath || normalized == target || resolved == targetResolved || normalized == target {
+                return UnsafeRawPointer(header)
+            }
+            if !name.contains("/") && name == fileName {
+                return UnsafeRawPointer(header)
+            }
+            return nil
+        }
+
+        if firstNewIndex < count {
+            for index in firstNewIndex..<count {
+                if let base = match(index) { return base }
+            }
+        }
+        for index in 0..<min(firstNewIndex, count) {
+            if let base = match(index) { return base }
+        }
+        if let symbol = dlsym(handle, "__mh_execute_header") {
+            return UnsafeRawPointer(symbol)
+        }
+        if let symbol = dlsym(handle, "__mh_dylib_header") {
+            return UnsafeRawPointer(symbol)
+        }
+        if count == firstNewIndex + 1, let header = _dyld_get_image_header(firstNewIndex) {
+            return UnsafeRawPointer(header)
+        }
+        return nil
+    }
+
+    private func runProgramOnBackground(originalPath: String, fileName: String, argv: [String]) {
+        let fm = FileManager.default
+        let originalURL = URL(fileURLWithPath: originalPath)
+        var loadPath = originalPath
+        var patchedURL: URL?
+        var entryOffset: UInt64?
+        var loadedAsExecutable = false
+        var signingFailure: String?
+
+        defer {
+            if let patchedURL = patchedURL {
+                try? fm.removeItem(at: patchedURL)
+            }
+        }
+
+        let info: MachOProgramInfo
+        do {
+            info = try MachOProgram.inspect(url: originalURL)
+        } catch {
+            DispatchQueue.main.async {
+                self.emitErrorLine("Could not load \(fileName): \(error.localizedDescription)")
+                self.finishRun()
+            }
+            return
+        }
+
+        var inputURL = originalURL
+        if info.isExecutable {
+            do {
+                let patchDir = fm.temporaryDirectory.appendingPathComponent("KTermPrograms", isDirectory: true)
+                try fm.createDirectory(at: patchDir, withIntermediateDirectories: true)
+                let patched = patchDir.appendingPathComponent("\(UUID().uuidString)-\(fileName)")
+                entryOffset = try MachOProgram.patchExecutable(
+                    inputURL: originalURL,
+                    outputURL: patched,
+                    installName: fileName
+                )
+                patchedURL = patched
+                inputURL = patched
+                loadedAsExecutable = true
+            } catch {
+                DispatchQueue.main.async {
+                    self.emitErrorLine("Could not prepare \(fileName): \(error.localizedDescription)")
+                    self.finishRun()
+                }
+                return
+            }
+        } else if !info.isDylib {
+            DispatchQueue.main.async {
+                self.emitErrorLine("Could not load \(fileName): it is not an arm64 iOS program or dylib.")
+                self.finishRun()
+            }
+            return
+        }
+
+        let signer = ZSigner.shared
+        if signer.hasIdentity() {
+            emitLine("[Signing \(fileName) with your certificate...]")
+            do {
+                let signedURL = try signer.sign(
+                    inputURL: inputURL,
+                    fileName: fileName,
+                    identifier: Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+                )
+                loadPath = signedURL.path
+                emitLine("[Signed. Loading the signed copy.]")
+            } catch {
+                signingFailure = error.localizedDescription
+                emitLine("[Could not sign \(fileName): \(signingFailure ?? "unknown error")]")
+                emitLine("[Trying the prepared file.]")
+                loadPath = inputURL.path
+            }
+        } else {
+            loadPath = inputURL.path
+        }
+
+        let imageCountBefore = _dyld_image_count()
+        guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_LOCAL) else {
+            let message = dlerrorText()
+            DispatchQueue.main.async {
+                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message, signingFailure: signingFailure))
+                self.finishRun()
+            }
+            return
+        }
+
+        let entry: EntryFunction
+        if loadedAsExecutable {
+            guard let offset = entryOffset,
+                  let base = loadedImageBase(handle: handle, loadPath: loadPath, fileName: fileName, firstNewIndex: imageCountBefore) else {
+                dlclose(handle)
+                DispatchQueue.main.async {
+                    self.appendLine("dlopen loaded \(fileName), but KTerm could not find its loaded image to call LC_MAIN.")
+                    self.finishRun()
+                }
+                return
+            }
+            entry = unsafeBitCast(base.advanced(by: Int(offset)), to: EntryFunction.self)
+        } else {
+            guard let symbol = dlsym(handle, programEntrySymbolName) else {
+                let message = dlerrorText()
+                dlclose(handle)
+                DispatchQueue.main.async {
+                    self.appendLine("dlopen loaded \(fileName), but it does not export \(programEntrySymbolName).")
+                    self.appendLine("System error: \(message)")
+                    self.appendLine("Compile a C program with: int main(int argc, char **argv)")
+                    self.finishRun()
+                }
+                return
+            }
+            entry = unsafeBitCast(symbol, to: EntryFunction.self)
+        }
+
+        guard let stdinPipe = makePipe() else {
+            let err = errno
+            dlclose(handle)
+            DispatchQueue.main.async {
+                self.appendLine("Could not create a stdin pipe for the program (errno \(err)).")
+                self.finishRun()
+            }
+            return
+        }
+
+        var outputRead: Int32 = -1
+        var outputWrite: Int32 = -1
+        if kterm_open_output_pty(&outputRead, &outputWrite) != 0 {
+            if let fallback = makePipe() {
+                outputRead = fallback.read
+                outputWrite = fallback.write
+            } else {
+                let err = errno
+                close(stdinPipe.read)
+                close(stdinPipe.write)
+                dlclose(handle)
+                DispatchQueue.main.async {
+                    self.appendLine("Could not create an output terminal for the program (errno \(err)).")
+                    self.finishRun()
+                }
+                return
+            }
+        }
+
+        fflush(stdout)
+        fflush(stderr)
+
+        let savedIn = dup(0)
+        let savedOut = dup(1)
+        let savedErr = dup(2)
+
+        func restoreFileDescriptors() {
+            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
+            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
+            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        }
+
+        guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
+            restoreFileDescriptors()
+            close(stdinPipe.read)
+            close(stdinPipe.write)
+            close(outputRead)
+            close(outputWrite)
+            dlclose(handle)
+            DispatchQueue.main.async {
+                self.appendLine("Could not save the console file descriptors.")
+                self.finishRun()
+            }
+            return
+        }
+
+        dup2(stdinPipe.read, 0)
+        close(stdinPipe.read)
+        dup2(outputWrite, 1)
+        dup2(outputWrite, 2)
+        close(outputWrite)
+        setvbuf(stdout, nil, _IONBF, 0)
+        setvbuf(stderr, nil, _IONBF, 0)
+
+        let current = Session(stdinWrite: stdinPipe.write, stdoutRead: outputRead)
+
+        DispatchQueue.main.sync {
+            self.session = current
+            if loadedAsExecutable {
+                self.appendLine("Loaded \(fileName). Calling its LC_MAIN entry point.")
+            } else {
+                self.appendLine("dlopen loaded \(fileName). Calling main.")
+            }
+        }
+
+        current.startReader { [weak self] text in
+            self?.appendOutput(text)
+        }
+
+        let args = argv.isEmpty ? [fileName] : argv
+        var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cArgs.append(nil)
+
+        var crashSignal: Int32 = 0
+        let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+
+        for pointer in cArgs {
+            if let pointer = pointer {
+                free(pointer)
+            }
+        }
+
+        if crashSignal == 0 {
+            fflush(stdout)
+            fflush(stderr)
+        }
+
+        restoreFileDescriptors()
+        current.closeStdinIfNeeded()
+        _ = current.drained.wait(timeout: .now() + 2.0)
+        dlclose(handle)
+
+        DispatchQueue.main.async {
+            self.appendLine("")
+            if crashSignal == SIGINT {
+                self.appendLine("[Program stopped by Ctrl-C]")
+            } else if crashSignal != 0 {
+                self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
+            } else {
+                self.appendLine("[Program exited with code \(returnCode)]")
+            }
+            self.finishRun()
+        }
     }
 
     // MARK: - Run
@@ -1409,7 +1769,7 @@ final class ConsoleModel {
         lines.append("")
 
         if let signingFailure = signingFailure {
-            lines.append("KTerm tried to sign the dylib on this phone, but signing failed:")
+            lines.append("KTerm tried to sign the file on this phone, but signing failed:")
             lines.append(signingFailure)
             lines.append("")
             lines.append("Check that the imported certificate is the Apple ID certificate that SideStore used to sign KTerm, and that the password is correct.")
@@ -1417,15 +1777,15 @@ final class ConsoleModel {
             lines.append("Or remove it with: cert clear")
         } else if looksLikeSignatureError(error) {
             if ZSigner.shared.hasIdentity() {
-                lines.append("iOS refused the code signature on the dylib.")
+                lines.append("iOS refused the code signature on the file.")
                 lines.append("KTerm signed the copy with your imported certificate, but iOS still refused it.")
                 lines.append("Signing may not have completed, or the certificate does not match this install of KTerm.")
                 lines.append("Import the certificate again: cert clear, then cert import <file.p12> <password>.")
                 lines.append("Signing identity: \(ZSigner.shared.identityInfo())")
                 lines.append("Bundle id: \(Bundle.main.bundleIdentifier ?? "none")")
             } else {
-                lines.append("What this means: iOS refused the code signature on the dylib.")
-                lines.append("An unsigned or ad-hoc signed dylib will not load, even with JIT or a debugger on.")
+                lines.append("What this means: iOS refused the code signature on the file.")
+                lines.append("An unsigned or ad-hoc signed file will not load, even with JIT or a debugger on.")
                 lines.append("The file must be signed with the Apple ID certificate that SideStore used to sign KTerm.")
                 lines.append("")
                 lines.append("KTerm does not have your signing certificate yet.")
@@ -1435,11 +1795,11 @@ final class ConsoleModel {
                 lines.append("     SideStore keeps its own copy in its app data. KTerm cannot read it.")
                 lines.append("  2. Copy the .p12 into Documents: Files app > On My iPhone > KTerm.")
                 lines.append("  3. Type: cert import <file.p12> <password>")
-                lines.append("  4. Run the dylib again. KTerm signs a copy on this phone and loads it.")
+                lines.append("  4. Run it again. KTerm signs a copy on this phone and loads it.")
             }
         } else {
-            lines.append("Check that the file is an arm64 iOS dylib built for this phone.")
-            lines.append("A dylib built for a Mac, the simulator, or another CPU cannot load.")
+            lines.append("Check that the file is an arm64 iOS program or dylib built for this phone.")
+            lines.append("A file built for a Mac, the simulator, or another CPU cannot load.")
             lines.append("If the file name is wrong, type ls to see the files in Documents.")
         }
 

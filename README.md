@@ -1,23 +1,28 @@
 # KTerm
 
-KTerm is an iOS console app that runs small programs compiled on a real computer as native arm64 code, inside the app. No compiler runs on the phone.
+KTerm is an iOS console app that runs arm64 iOS command line programs inside the app. It can run a prebuilt program file, a dylib, or a C file compiled on the phone with the built-in `cc`.
 
-The app loads a dylib from its Documents folder with `dlopen`, finds the entry symbol, runs it on a background thread, and shows stdout and stderr live. Input lines go to the program's stdin. The exit code is shown when the program ends.
+Prebuilt programs are loaded the way LiveContainer loads apps: the app changes the Mach-O executable type to a dylib, shrinks `__PAGEZERO`, signs the copy, loads it with `dlopen`, and jumps to its `LC_MAIN` entry with `argc` and `argv`. The program needs no `kterm_main`. stdout and stderr stream live into the terminal (with ANSI colors), typed lines go to stdin, and Ctrl-C stops it.
 
-## What works now (v0.2.0)
+## What works now
 
 - Full-screen terminal surface with an inline prompt and input line, colored prompt, high-contrast 17 pt monospace text, red errors, a dark keyboard, and an extra-keys row (Ctrl, Esc, arrows, Tab, Paste) above the keyboard.
 - Sticky Ctrl supports Ctrl-C, Ctrl-D, Ctrl-L, Ctrl-A/E/B/F, Ctrl-W/U/K, and Ctrl-P/N from the button row or a hardware keyboard.
-- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cert`.
-- `run hello.dylib` prepares `Documents/hello.dylib`, loads it with `dlopen`, calls `int kterm_main(int argc, char **argv)`, streams stdout and stderr, feeds typed lines to stdin, and prints the exit code.
+- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`.
+- A bare name runs `Documents/bin/<name>` when that file exists. `./name` runs a file in the current folder. Arguments after the name go to the program, for example `fastfetch --logo none`. If nothing matches, KTerm prints `not found`.
+- Prebuilt arm64 iOS programs (Mach-O `MH_EXECUTE`) are patched to `MH_DYLIB`, loaded with `dlopen`, and entered at their `LC_MAIN` entry with `argc` and `argv`. They do not need `kterm_main`.
+- `cc hello.c [-o name]` writes a program named `hello` into the current folder with the built-in tcc compiler and does not run it. `./hello` runs it. Plain `int main(int argc, char **argv)` works.
+- `run hello.dylib` still loads a legacy dylib from the current folder, calls `int kterm_main(int argc, char **argv)`, streams stdout and stderr, feeds typed lines to stdin, and prints the exit code.
+- Program stdout and stderr go through a pseudo-terminal, so programs see a terminal and emit colors. The terminal displays ANSI SGR colors (16, 256, and RGB).
 - Type `:eof` while a program runs to close its stdin.
-- On-device signing: import your Apple ID certificate with `cert import <file.p12> <password>`. KTerm signs the dylib on the phone with [zsign](https://github.com/zhlynn/zsign) and the app's provisioning profile, writes the signed bytes to a new file, and loads that file.
+- On-device signing: import your Apple ID certificate with `cert import <file.p12> <password>`. KTerm signs the program or dylib copy on the phone with [zsign](https://github.com/zhlynn/zsign) and the app's provisioning profile, writes the signed bytes to a new file, and loads that file.
 - Shows the JIT/debugger flag (`CS_DEBUGGED`) and the `get-task-allow` flag. These flags do not change the code signature check.
 - A crash in the dylib is caught where possible with signal handlers and a non-local jump. KTerm then shows the signal and stays open.
 
 ### Limits (read this)
 
 - The program runs in the same process as KTerm. iOS does not let an app start a second process.
+- A program that calls `exit()` ends KTerm itself.
 - Crash catching is best effort. A crash that holds a lock, damages memory, or is not one of the handled signals can still close KTerm.
 - A hanging program cannot be stopped safely. If a program hangs, force-quit KTerm from the iPhone app switcher.
 - A loaded program can read and change anything the app can access.
@@ -32,12 +37,24 @@ The app loads a dylib from its Documents folder with `dlopen`, finds the entry s
 
 No paid developer account is needed. JIT is not needed to run dylibs.
 
+## Run a program from Documents/bin
+
+1. On the iPhone, open KTerm once. At first launch KTerm creates its Documents folder and writes a starter `README.txt` in it. The **KTerm** folder then appears in the Files app under **On My iPhone**.
+2. In KTerm, type `mkdir bin`.
+3. Copy an arm64 iOS command line program into **On My iPhone > KTerm > bin** using the Files app. Keep the program's file name; for example, put `fastfetch` in `bin`.
+4. In KTerm, type `fastfetch --logo none`, or `fastfetch`. Arguments after the name are passed to it.
+5. To run a program from the current folder instead, type `./name`.
+
+The same signing rule below applies to prebuilt programs: import your certificate with `cert import`, and KTerm signs the patched copy before loading it.
+
+To try the fastfetch test target, unpack `https://github.com/owngoal-dev/fastfetch/releases/download/v2.73.1-1/wiki.qaq.fastfetch_2.73.1-1_iphoneos-arm64.deb` on a computer and copy `var/jb/usr/bin/fastfetch` to `Documents/bin/fastfetch`. The `/var/jb` paths in the binary are only for its dpkg status file.
+
 ## Put a dylib in Documents
 
 1. Build `hello.dylib` (see below), or download `KTerm-sample-dylib` from the Actions run page.
-2. On the iPhone, open KTerm once. At first launch KTerm creates its Documents folder and writes a starter `README.txt` in it. The **KTerm** folder then appears in the Files app under **On My iPhone**.
+2. On the iPhone, open KTerm once. The **KTerm** folder appears in the Files app under **On My iPhone**.
 3. Open the Files app, go to **On My iPhone > KTerm**, and copy `hello.dylib` there.
-4. In KTerm, type `ls` to see the file.
+4. In KTerm, type `run hello.dylib`.
 
 ## Download a file with curl
 
@@ -93,9 +110,32 @@ If you do not import a certificate, KTerm still tries to load the dylib as it is
 
 **LiveContainer loose dylib re-signing:** not tested and not claimed here.
 
-## Compile a new program on a Mac
+## Compile C in KTerm with cc
 
-The dylib must be arm64 code for iOS and export this C function:
+Create `hello.c` in KTerm with `edit hello.c` (or copy it in from the Files app):
+
+```c
+#include <stdio.h>
+
+int main(int argc, char **argv)
+{
+    puts("hello");
+    return 0;
+}
+```
+
+Compile it, then run it:
+
+```text
+cc hello.c
+./hello
+```
+
+`cc hello.c` creates `hello` in the current folder and does not run it. Use `-o name` to pick another file name. Errors show the file and line and leave no output file.
+
+## Compile a new dylib on a Mac
+
+The legacy dylib must be arm64 code for iOS and export this C function:
 
 ```c
 __attribute__((visibility("default")))
@@ -124,6 +164,7 @@ The workflow in `.github/workflows/build.yml` runs on `macos-latest`. It:
 
 - builds OpenSSL and patched zsign for arm64 iOS, and caches them with `actions/cache`;
 - builds `KTerm.app` for arm64 iOS with the iPhoneOS SDK, signs the app bundle ad-hoc (no Apple ID), and packages it as `build/KTerm.ipa`;
+- tests the built-in shell, `cc` producing arm64 iOS executables with a plain `main`, and the executable-to-dylib Mach-O patcher;
 - builds `sample/hello.c` into `build/hello.dylib`;
 - caches the Swift module cache with `actions/cache`;
 - uploads two artifacts: `KTerm-unsigned-ipa` and `KTerm-sample-dylib`;
@@ -138,7 +179,7 @@ The run summary shows which mode was used.
 
 ## Files
 
-- `app/KTerm/` - app source: console UI, runner, certificate import and signing, zsign shim, and a small C crash guard
+- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, certificate import and signing, zsign shim, and a small C crash guard
 - `sample/hello.c`, `sample/build_sample.sh` - sample program and its build script
 - `scripts/build.sh` - builds the app and the unsigned IPA
 - `scripts/build_zsign.sh` - builds OpenSSL and patched zsign for arm64 iOS
@@ -148,6 +189,7 @@ The run summary shows which mode was used.
 ## Credits and licenses
 
 - [MacBridge](https://github.com/liaojinxuan666-eng/MacBridge) for the idea of loading compiled arm64 code on sideloaded iOS.
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer) for the MH_EXECUTE-to-dylib and shrunk `__PAGEZERO` technique.
 - [zsign](https://github.com/zhlynn/zsign) (MIT) signs dylibs on the phone.
 - [OpenSSL](https://github.com/openssl/openssl) 3.5 (Apache-2.0) provides libcrypto for zsign.
 - The on-device signing flow and the zsign patch come from the [dlopentest research](https://github.com/paulstraw/slashplayed/tree/main/research/dlopentest).
