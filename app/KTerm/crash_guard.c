@@ -1,5 +1,7 @@
 #include "crash_guard.h"
+#include "litehook.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
