@@ -460,9 +460,7 @@ final class ConsoleModel {
     private var ipaBusy = false
     private var interactiveEmulator: TerminalEmulator?
     private var interactiveProgramActive = false
-    private var altScreenScanPending = ""
     private var pendingScreenRender = false
-    private let altScreenSequences = ["\u{1b}[?1049h", "\u{1b}[?1047h", "\u{1b}[?47h"]
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -519,78 +517,46 @@ final class ConsoleModel {
         onPromptChange?()
     }
 
-    private func altScreenPendingSuffix(_ text: String) -> String {
-        var best = 0
-        for sequence in altScreenSequences {
-            let limit = min(sequence.count - 1, text.count)
-            if limit <= best { continue }
-            var length = limit
-            while length > 0 {
-                if text.hasSuffix(String(sequence.prefix(length))) {
-                    if length > best { best = length }
-                    break
-                }
-                length -= 1
-            }
-        }
-        if best == 0 { return "" }
-        return String(text.suffix(best))
-    }
-
-    private func flushAltScreenScan() {
-        guard !altScreenScanPending.isEmpty else { return }
-        let pending = altScreenScanPending
-        altScreenScanPending = ""
-        if !interactiveProgramActive {
-            appendOutput(pending)
-        }
-    }
-
+    // Runs output through a screen buffer once a program emits escape
+    // sequences. When it enters the alternate screen (vim, nano), the view
+    // switches to the screen buffer and starts forwarding raw keys.
     private func handleProgramOutput(_ text: String) {
-        if interactiveProgramActive, let emulator = interactiveEmulator {
+        if let emulator = interactiveEmulator {
             emulator.feed(text)
             if let response = emulator.takeResponses() {
                 session?.writeStdin(response)
             }
-            scheduleInteractiveRender()
+            if interactiveProgramActive {
+                scheduleInteractiveRender()
+                return
+            }
+            if emulator.usingAlternateScreen {
+                interactiveProgramActive = true
+                onInteractiveChange?(true)
+                scheduleInteractiveRender()
+                return
+            }
+            appendOutput(text)
             return
         }
-        let combined = altScreenScanPending + text
-        altScreenScanPending = ""
-        var foundRange: Range<String.Index>?
-        for sequence in altScreenSequences {
-            if let range = combined.range(of: sequence) {
-                if foundRange == nil || range.lowerBound < foundRange!.lowerBound {
-                    foundRange = range
-                }
-            }
-        }
-        if let range = foundRange {
-            let prefix = String(combined[..<range.lowerBound])
-            if !prefix.isEmpty {
-                appendOutput(prefix)
-            }
-            let rest = String(combined[range.lowerBound...])
+        if text.contains("\u{1b}") {
             let size = currentTerminalSize()
             let emulator = TerminalEmulator(rows: size.rows, columns: size.columns)
             interactiveEmulator = emulator
-            interactiveProgramActive = true
-            emulator.feed(rest)
+            emulator.feed(text)
             if let response = emulator.takeResponses() {
                 session?.writeStdin(response)
             }
-            onInteractiveChange?(true)
-            scheduleInteractiveRender()
+            if emulator.usingAlternateScreen {
+                interactiveProgramActive = true
+                onInteractiveChange?(true)
+                scheduleInteractiveRender()
+                return
+            }
+            appendOutput(text)
             return
         }
-        let pending = altScreenPendingSuffix(combined)
-        if !pending.isEmpty {
-            altScreenScanPending = pending
-        }
-        let emitText = pending.isEmpty ? combined : String(combined.dropLast(pending.count))
-        if !emitText.isEmpty {
-            appendOutput(emitText)
-        }
+        appendOutput(text)
     }
 
     private func scheduleInteractiveRender() {
@@ -606,10 +572,10 @@ final class ConsoleModel {
     }
 
     private func endInteractiveMode() {
-        flushAltScreenScan()
-        if interactiveProgramActive {
-            interactiveProgramActive = false
-            interactiveEmulator = nil
+        let wasInteractive = interactiveProgramActive
+        interactiveProgramActive = false
+        interactiveEmulator = nil
+        if wasInteractive {
             onInteractiveChange?(false)
         }
     }
@@ -1659,7 +1625,6 @@ final class ConsoleModel {
         session = nil
         interactiveProgramActive = false
         interactiveEmulator = nil
-        altScreenScanPending = ""
         onRunningChange?(true)
         let path = url.path
         let docs = shell.documentsURL
