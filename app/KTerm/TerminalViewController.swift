@@ -31,9 +31,7 @@ private final class TerminalKeyButton: UIButton {
     }
 }
 
-private let kTerminalBlinkAttribute = NSAttributedString.Key("KTermTerminalBlink")
-
-// Blink SGR state stored on attributed runs so the view can toggle them.
+// Blink SGR state for a run of terminal output.
 private final class TerminalBlinkState: NSObject, NSCopying {
     let foreground: UIColor
     let background: UIColor?
@@ -198,10 +196,10 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor,
-        blinkColorBlocks: Bool
-    ) -> NSAttributedString {
+        defaultBackground: UIColor
+    ) -> (attributed: NSAttributedString, blinkRuns: [(range: NSRange, state: TerminalBlinkState)]) {
         let result = NSMutableAttributedString()
+        var blinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
         let combined = pending + text
         pending = ""
         var index = combined.startIndex
@@ -263,24 +261,26 @@ private final class TerminalAnsiRenderer {
                 }
                 let plain = String(combined[index..<plainEnd])
                 if !plain.isEmpty {
-                    let blockGlyphs: Set<Character> = ["█", "●", "◆", "▲", "■", "★"]
-                    let hasBlockGlyph = plain.contains { blockGlyphs.contains($0) }
-                    let forceBlink = blinkColorBlocks && (style.background != nil || hasBlockGlyph)
-                    result.append(NSAttributedString(
-                        string: plain,
-                        attributes: makeAttributes(
-                            regularFont: regularFont,
-                            boldFont: boldFont,
-                            defaultForeground: defaultForeground,
-                            defaultBackground: defaultBackground,
-                            forceBlink: forceBlink
-                        )
-                    ))
+                    let styled = makeAttributes(
+                        regularFont: regularFont,
+                        boldFont: boldFont,
+                        defaultForeground: defaultForeground,
+                        defaultBackground: defaultBackground
+                    )
+                    let chunk = NSAttributedString(string: plain, attributes: styled.attributes)
+                    let start = result.length
+                    result.append(chunk)
+                    if let blink = styled.blink {
+                        blinkRuns.append((
+                            range: NSRange(location: start, length: chunk.length),
+                            state: blink
+                        ))
+                    }
                 }
                 index = plainEnd
             }
         }
-        return result
+        return (result, blinkRuns)
     }
 
     private func parseCSI(in text: String, start: String.Index) -> (end: String.Index?, parameters: String?) {
@@ -414,9 +414,8 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor,
-        forceBlink: Bool
-    ) -> [NSAttributedString.Key: Any] {
+        defaultBackground: UIColor
+    ) -> (attributes: [NSAttributedString.Key: Any], blink: TerminalBlinkState?) {
         var foreground = style.foreground ?? defaultForeground
         var background = style.background
         if style.reverse {
@@ -444,15 +443,16 @@ private final class TerminalAnsiRenderer {
         if style.strikethrough {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
-        if style.blink || forceBlink {
-            attributes[kTerminalBlinkAttribute] = TerminalBlinkState(
+        var blink: TerminalBlinkState?
+        if style.blink {
+            blink = TerminalBlinkState(
                 foreground: foreground,
                 background: background,
                 hiddenColor: defaultBackground,
                 rapid: style.blinkRapid
             )
         }
-        return attributes
+        return (attributes, blink)
     }
 }
 
@@ -850,22 +850,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     // MARK: - ANSI blink
 
-    private func containsBlinkAttribute(_ attributed: NSAttributedString) -> Bool {
-        guard attributed.length > 0 else { return false }
-        var found = false
-        attributed.enumerateAttribute(
-            kTerminalBlinkAttribute,
-            in: NSRange(location: 0, length: attributed.length),
-            options: []
-        ) { value, _, stop in
-            if value is TerminalBlinkState {
-                found = true
-                stop.pointee = ObjCBool(true)
-            }
-        }
-        return found
-    }
-
     private func blinkIsHidden(_ state: TerminalBlinkState, tick: Int) -> Bool {
         if state.rapid {
             return tick % 2 == 1
@@ -1115,13 +1099,16 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return result
     }
 
-    private func attributedOutput(_ text: String, style: TerminalOutputStyle) -> NSAttributedString {
+    private func attributedOutput(
+        _ text: String,
+        style: TerminalOutputStyle
+    ) -> (attributed: NSAttributedString, blinkRuns: [(range: NSRange, state: TerminalBlinkState)]) {
         switch style {
         case .error:
-            return NSAttributedString(string: text, attributes: [
+            return (NSAttributedString(string: text, attributes: [
                 .font: bodyFont,
                 .foregroundColor: errorColor,
-            ])
+            ]), [])
         case .promptEcho:
             let prompt = model.promptText
             if text.hasPrefix(prompt) {
@@ -1132,20 +1119,19 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                     .font: bodyFont,
                     .foregroundColor: outputColor,
                 ]))
-                return result
+                return (result, [])
             }
-            return NSAttributedString(string: text, attributes: [
+            return (NSAttributedString(string: text, attributes: [
                 .font: bodyFont,
                 .foregroundColor: outputColor,
-            ])
+            ]), [])
         case .normal:
             return ansiRenderer.render(
                 text,
                 regularFont: bodyFont,
                 boldFont: promptFont,
                 defaultForeground: outputColor,
-                defaultBackground: background,
-                blinkColorBlocks: model.blinksFastfetchColorBlocks
+                defaultBackground: background
             )
         }
     }
@@ -2597,28 +2583,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if style != .normal {
             ansiRenderer.reset()
         }
-        let attributed = attributedOutput(text, style: style)
+        let output = attributedOutput(text, style: style)
+        let attributed = output.attributed
         guard attributed.length > 0 else { return }
-        let hasBlink = containsBlinkAttribute(attributed)
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
         let wasAtBottom = stickToBottom
         let insertionPoint = committedLength
         let delta = attributed.length
-        var newBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
-        if hasBlink {
-            attributed.enumerateAttribute(
-                kTerminalBlinkAttribute,
-                in: NSRange(location: 0, length: attributed.length),
-                options: []
-            ) { value, range, _ in
-                if let state = value as? TerminalBlinkState {
-                    newBlinkRuns.append((
-                        range: NSRange(location: insertionPoint + range.location, length: range.length),
-                        state: state
-                    ))
-                }
-            }
+        let newBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = output.blinkRuns.map { run in
+            (range: NSRange(location: insertionPoint + run.range.location, length: run.range.length),
+             state: run.state)
         }
 
         isMutatingText = true
