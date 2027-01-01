@@ -119,6 +119,7 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/EditorViewController.swift" \
   "$ROOT/app/KTerm/SettingsViewController.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
+  "$ROOT/app/KTerm/TerminalEmulator.swift" \
   "$OBJ/crash_guard.o" \
   "$OBJ/GuestHooks.o" \
   "$OBJ/litehook.o" \

@@ -9,6 +9,7 @@ enum MachOProgramError: LocalizedError {
     case missingPageZero
     case truncated
     case noSpaceForID
+    case noSpaceForLoadCommands
 
     var errorDescription: String? {
         switch self {
@@ -28,6 +29,8 @@ enum MachOProgramError: LocalizedError {
             return "the Mach-O load commands are incomplete"
         case .noSpaceForID:
             return "there is no room in the Mach-O header for LC_ID_DYLIB"
+        case .noSpaceForLoadCommands:
+            return "there is no room in the Mach-O header for the load commands"
         }
     }
 }
@@ -56,6 +59,11 @@ enum MachOProgram {
     private static let lcSegment64: UInt32 = 0x19
     private static let lcMain: UInt32 = 0x80000028
     private static let lcIDDylib: UInt32 = 0xd
+    private static let lcLoadDylib: UInt32 = 0xc
+    private static let lcLoadWeakDylib: UInt32 = 0x80000018
+    private static let lcReexportDylib: UInt32 = 0x8000001f
+    private static let lcLazyLoadDylib: UInt32 = 0x20
+    private static let lcRpath: UInt32 = 0x8000001c
     private static let lcLoadDylinker: UInt32 = 0xe
     private static let segmentCommandSize = 72
     private static let sectionSize = 80
@@ -75,6 +83,13 @@ enum MachOProgram {
         let dylinkerOffset: Int?
         let dylinkerCommandSize: Int?
         let firstDataOffset: Int
+        let commands: [LoadCommand]
+    }
+
+    private struct LoadCommand {
+        let cmd: UInt32
+        let offset: Int
+        let size: Int
     }
 
     static func inspect(url: URL) throws -> MachOProgramInfo {
@@ -89,8 +104,17 @@ enum MachOProgram {
     }
 
     // Writes a patched copy to outputURL and returns the LC_MAIN entry offset.
+    // libraryDirectory, when set, becomes the LC_RPATH for the program so
+    // libraries installed in Documents/lib are found after the temporary copy
+    // is loaded from Caches or /tmp. /var/jb rpaths and library paths are
+    // rewritten so Procursus packages do not depend on jailbreak paths.
     @discardableResult
-    static func patchExecutable(inputURL: URL, outputURL: URL, installName: String) throws -> UInt64 {
+    static func patchExecutable(
+        inputURL: URL,
+        outputURL: URL,
+        installName: String,
+        libraryDirectory: String? = nil
+    ) throws -> UInt64 {
         let data: Data
         do {
             data = try Data(contentsOf: inputURL)
@@ -124,46 +148,37 @@ enum MachOProgram {
             writeU64(&bytes, pageZeroOffset + 32, 0)
         }
 
-        if !parsed.hasIDDylib {
-            let name = installName.isEmpty ? "program" : installName
-            let commandSize = align8(dylibCommandSize + name.utf8.count + 1)
-            let headerEnd = minimalHeaderSize + Int(parsed.sizeofcmds)
-
-            if headerEnd + commandSize <= parsed.firstDataOffset && headerEnd + commandSize <= bytes.count {
-                var command = [UInt8](repeating: 0, count: commandSize)
-                writeU32(&command, 0, lcIDDylib)
-                writeU32(&command, 4, UInt32(commandSize))
-                writeU32(&command, 8, UInt32(dylibCommandSize))
-                writeU32(&command, 12, 2)
-                writeU32(&command, 16, 0x10000)
-                writeU32(&command, 20, 0x10000)
-                let nameBytes = Array(name.utf8.prefix(commandSize - dylibCommandSize - 1))
-                for (index, byte) in nameBytes.enumerated() {
-                    command[dylibCommandSize + index] = byte
-                }
-                bytes.replaceSubrange(headerEnd..<(headerEnd + commandSize), with: command)
-                writeU32(&bytes, 16, parsed.ncmds + 1)
-                writeU32(&bytes, 20, parsed.sizeofcmds + UInt32(commandSize))
-            } else if let dylinkerOffset = parsed.dylinkerOffset,
-                      let dylinkerSize = parsed.dylinkerCommandSize,
-                      dylinkerSize >= dylibCommandSize + 2 {
-                // Reuse LC_LOAD_DYLINKER when the header has no free space.
-                var command = [UInt8](repeating: 0, count: dylinkerSize)
-                writeU32(&command, 0, lcIDDylib)
-                writeU32(&command, 4, UInt32(dylinkerSize))
-                writeU32(&command, 8, UInt32(dylibCommandSize))
-                writeU32(&command, 12, 2)
-                writeU32(&command, 16, 0x10000)
-                writeU32(&command, 20, 0x10000)
-                let available = dylinkerSize - dylibCommandSize - 1
-                let nameBytes = Array(name.utf8.prefix(available))
-                for (index, byte) in nameBytes.enumerated() {
-                    command[dylibCommandSize + index] = byte
-                }
-                bytes.replaceSubrange(dylinkerOffset..<(dylinkerOffset + dylinkerSize), with: command)
-            } else {
-                throw MachOProgramError.noSpaceForID
+        let addIDName: String? = parsed.hasIDDylib ? nil : (installName.isEmpty ? "program" : installName)
+        do {
+            bytes = try applyingLoadCommandChanges(
+                to: bytes,
+                parsed: parsed,
+                addIDName: addIDName,
+                libraryDirectory: libraryDirectory
+            )
+        } catch MachOProgramError.noSpaceForLoadCommands {
+            // Older binaries with no padding in the header: reuse LC_LOAD_DYLINKER
+            // for LC_ID_DYLIB when no new rpath is needed.
+            guard libraryDirectory == nil, !parsed.hasIDDylib,
+                  let dylinkerOffset = parsed.dylinkerOffset,
+                  let dylinkerSize = parsed.dylinkerCommandSize,
+                  dylinkerSize >= dylibCommandSize + 2 else {
+                throw MachOProgramError.noSpaceForLoadCommands
             }
+            let name = installName.isEmpty ? "program" : installName
+            var command = [UInt8](repeating: 0, count: dylinkerSize)
+            writeU32(&command, 0, lcIDDylib)
+            writeU32(&command, 4, UInt32(dylinkerSize))
+            writeU32(&command, 8, UInt32(dylibCommandSize))
+            writeU32(&command, 12, 2)
+            writeU32(&command, 16, 0x10000)
+            writeU32(&command, 20, 0x10000)
+            let available = dylinkerSize - dylibCommandSize - 1
+            let nameBytes = Array(name.utf8.prefix(available))
+            for (index, byte) in nameBytes.enumerated() {
+                command[dylibCommandSize + index] = byte
+            }
+            bytes.replaceSubrange(dylinkerOffset..<(dylinkerOffset + dylinkerSize), with: command)
         }
 
         do {
@@ -172,6 +187,169 @@ enum MachOProgram {
             throw MachOProgramError.unreadable(error.localizedDescription)
         }
         return entryOffset
+    }
+
+    // Returns the LC_ID_DYLIB install name of a dylib, or nil when it has none.
+    static func installName(of data: Data) -> String? {
+        guard let parsed = try? parse(Array(data)) else { return nil }
+        for item in parsed.commands where item.cmd == lcIDDylib {
+            guard item.offset + item.size <= parsed.bytes.count else { return nil }
+            let raw = Array(parsed.bytes[item.offset..<(item.offset + item.size)])
+            let name = commandPath(raw)
+            return name.isEmpty ? nil : name
+        }
+        return nil
+    }
+
+    // Rewrites rpaths and /var/jb load paths in an executable or dylib so it
+    // finds libraries in Documents/lib and has no jailbreak path left.
+    static func patchedLoadCommandsData(_ data: Data, libraryDirectory: String) throws -> Data {
+        let parsed = try parse(Array(data))
+        let bytes = try applyingLoadCommandChanges(
+            to: parsed.bytes,
+            parsed: parsed,
+            addIDName: nil,
+            libraryDirectory: libraryDirectory
+        )
+        return Data(bytes)
+    }
+
+    // Keeps the load command area within the fixed space before the first
+    // section: all file offsets in the Mach-O stay unchanged.
+    private static func applyingLoadCommandChanges(
+        to input: [UInt8],
+        parsed: Parsed,
+        addIDName: String?,
+        libraryDirectory: String?
+    ) throws -> [UInt8] {
+        var bytes = input
+        var rebuilt: [UInt8] = []
+        var commandCount: UInt32 = 0
+        var rpaths: [String] = []
+
+        for item in parsed.commands {
+            guard item.offset >= minimalHeaderSize, item.offset + item.size <= bytes.count else {
+                throw MachOProgramError.truncated
+            }
+            var raw = Array(bytes[item.offset..<(item.offset + item.size)])
+            switch item.cmd {
+            case lcLoadDylib, lcLoadWeakDylib, lcReexportDylib, lcLazyLoadDylib:
+                let name = commandPath(raw)
+                if name.hasPrefix("/var/jb/") {
+                    let rewritten = "@rpath/" + (name as NSString).lastPathComponent
+                    raw = rewritingCommandPath(raw, to: rewritten)
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            case lcIDDylib:
+                let name = commandPath(raw)
+                if name.hasPrefix("/var/jb/") {
+                    let rewritten = "@rpath/" + (name as NSString).lastPathComponent
+                    raw = rewritingCommandPath(raw, to: rewritten)
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            case lcRpath:
+                let path = commandPath(raw)
+                rpaths.append(path)
+                if path.hasPrefix("/var/jb") {
+                    // Drop jailbreak rpaths; the Documents/lib rpath replaces them.
+                    continue
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            default:
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            }
+        }
+
+        if let addIDName = addIDName {
+            let name = addIDName.isEmpty ? "program" : addIDName
+            rebuilt.append(contentsOf: makeDylibCommand(lcIDDylib, name: name))
+            commandCount += 1
+        }
+
+        if let libraryDirectory = libraryDirectory, !libraryDirectory.isEmpty {
+            if !rpaths.contains(libraryDirectory) {
+                rebuilt.append(contentsOf: makeRPathCommand(libraryDirectory))
+                commandCount += 1
+            }
+        }
+
+        let newSize = rebuilt.count
+        let maxEnd = min(parsed.firstDataOffset, bytes.count)
+        let newEnd = minimalHeaderSize + newSize
+        guard newEnd <= maxEnd else {
+            throw MachOProgramError.noSpaceForLoadCommands
+        }
+        let oldEnd = min(maxEnd, minimalHeaderSize + Int(parsed.sizeofcmds))
+        let clearEnd = max(oldEnd, newEnd)
+        for index in minimalHeaderSize..<clearEnd {
+            bytes[index] = 0
+        }
+        for (index, byte) in rebuilt.enumerated() {
+            bytes[minimalHeaderSize + index] = byte
+        }
+        writeU32(&bytes, 16, commandCount)
+        writeU32(&bytes, 20, UInt32(newSize))
+        return bytes
+    }
+
+    private static func makeDylibCommand(_ cmd: UInt32, name: String) -> [UInt8] {
+        let commandSize = align8(dylibCommandSize + name.utf8.count + 1)
+        var command = [UInt8](repeating: 0, count: commandSize)
+        writeU32(&command, 0, cmd)
+        writeU32(&command, 4, UInt32(commandSize))
+        writeU32(&command, 8, UInt32(dylibCommandSize))
+        writeU32(&command, 12, 2)
+        writeU32(&command, 16, 0x10000)
+        writeU32(&command, 20, 0x10000)
+        let nameBytes = Array(name.utf8.prefix(commandSize - dylibCommandSize - 1))
+        for (index, byte) in nameBytes.enumerated() {
+            command[dylibCommandSize + index] = byte
+        }
+        return command
+    }
+
+    private static func makeRPathCommand(_ path: String) -> [UInt8] {
+        let pathOffset = 12
+        let commandSize = align8(pathOffset + path.utf8.count + 1)
+        var command = [UInt8](repeating: 0, count: commandSize)
+        writeU32(&command, 0, lcRpath)
+        writeU32(&command, 4, UInt32(commandSize))
+        writeU32(&command, 8, UInt32(pathOffset))
+        let pathBytes = Array(path.utf8.prefix(commandSize - pathOffset - 1))
+        for (index, byte) in pathBytes.enumerated() {
+            command[pathOffset + index] = byte
+        }
+        return command
+    }
+
+    private static func commandPath(_ raw: [UInt8]) -> String {
+        guard raw.count >= 12 else { return "" }
+        let offset = Int(readU32(raw, 8))
+        guard offset >= 12, offset < raw.count else { return "" }
+        let slice = raw[offset..<raw.count]
+        let end = slice.firstIndex(of: 0) ?? slice.endIndex
+        return String(decoding: slice[..<end], as: UTF8.self)
+    }
+
+    private static func rewritingCommandPath(_ raw: [UInt8], to path: String) -> [UInt8] {
+        guard raw.count >= 12 else { return raw }
+        let offset = Int(readU32(raw, 8))
+        guard offset >= 12, offset < raw.count else { return raw }
+        let capacity = raw.count - offset - 1
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count <= capacity else { return raw }
+        var rewritten = raw
+        for index in offset..<raw.count {
+            rewritten[index] = 0
+        }
+        for (index, byte) in pathBytes.enumerated() {
+            rewritten[offset + index] = byte
+        }
+        return rewritten
     }
 
     private static func parse(_ bytes: [UInt8]) throws -> Parsed {
@@ -201,6 +379,7 @@ enum MachOProgram {
         var dylinkerOffset: Int?
         var dylinkerCommandSize: Int?
         var firstDataOffset = bytes.count
+        var commands: [LoadCommand] = []
 
         for _ in 0..<ncmds {
             guard offset + 8 <= commandsEnd else {
@@ -211,6 +390,7 @@ enum MachOProgram {
             guard cmdSize >= 8, offset + cmdSize <= commandsEnd else {
                 throw MachOProgramError.truncated
             }
+            commands.append(LoadCommand(cmd: cmd, offset: offset, size: cmdSize))
 
             switch cmd {
             case lcSegment64:
@@ -273,7 +453,8 @@ enum MachOProgram {
             hasIDDylib: hasIDDylib,
             dylinkerOffset: dylinkerOffset,
             dylinkerCommandSize: dylinkerCommandSize,
-            firstDataOffset: firstDataOffset
+            firstDataOffset: firstDataOffset,
+            commands: commands
         )
     }
 

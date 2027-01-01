@@ -32,6 +32,10 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns);
  * query it see the current view size. Returns 0 on success. */
 int kterm_set_pty_size(int fd, int rows, int columns);
 
+/* Replaces exit()/_exit() calls in a loaded program image with a return to
+ * kterm_run_guarded, so a real program does not end KTerm's process. */
+int kterm_rebind_program_exit(const void *imageHeader);
+
 #ifdef __cplusplus
 }
 #endif

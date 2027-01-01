@@ -274,6 +274,28 @@ final class ZSigner {
         return output
     }
 
+    // Signs bytes of an installed library or other dylib and returns the signed bytes.
+    func signData(_ data: Data, fileName: String, identifier: String) throws -> Data {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("KTermSign-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+        let input = workDir.appendingPathComponent(fileName.isEmpty ? "library.dylib" : fileName)
+        do {
+            try data.write(to: input, options: .atomic)
+        } catch {
+            throw ZSignError(message: "Could not write the file to sign (errno \(errno)).")
+        }
+        let signedName = "lib-\(UUID().uuidString)-\(input.lastPathComponent)"
+        let signedURL = try sign(inputURL: input, fileName: signedName, identifier: identifier)
+        defer { try? fm.removeItem(at: signedURL) }
+        do {
+            return try Data(contentsOf: signedURL)
+        } catch {
+            throw ZSignError(message: "Could not read the signed file: \(error.localizedDescription)")
+        }
+    }
+
     private func writeFreshFile(at url: URL, data: Data) throws {
         let fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else {

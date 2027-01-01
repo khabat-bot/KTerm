@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -16,9 +17,38 @@ extern char *ptsname(int);
 
 static sigjmp_buf g_jmp;
 static volatile sig_atomic_t g_crash_signal = 0;
+static volatile sig_atomic_t g_exit_requested = 0;
+static volatile sig_atomic_t g_exit_status = 0;
 static volatile sig_atomic_t g_program_active = 0;
 static volatile sig_atomic_t g_pending_interrupt = 0;
 static pthread_t g_program_thread;
+
+static void kterm_program_exit(int status) {
+    fflush(NULL);
+    g_exit_status = status;
+    g_exit_requested = 1;
+    if (g_program_active) {
+        siglongjmp(g_jmp, 1);
+    }
+    _exit(status);
+}
+
+int kterm_rebind_program_exit(const void *imageHeader) {
+    if (imageHeader == NULL) {
+        return -1;
+    }
+    void *realExit = dlsym(RTLD_DEFAULT, "exit");
+    void *realUnderscoreExit = dlsym(RTLD_DEFAULT, "_exit");
+    if (realExit != NULL) {
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realExit,
+                               (void *)kterm_program_exit, NULL);
+    }
+    if (realUnderscoreExit != NULL) {
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realUnderscoreExit,
+                               (void *)kterm_program_exit, NULL);
+    }
+    return 0;
+}
 
 static void kterm_crash_handler(int sig) {
     g_crash_signal = sig;
@@ -124,6 +154,8 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
     g_program_thread = pthread_self();
     g_program_active = 1;
     g_crash_signal = 0;
+    g_exit_requested = 0;
+    g_exit_status = 0;
     if (sigsetjmp(g_jmp, 1) == 0) {
         if (g_pending_interrupt) {
             g_pending_interrupt = 0;
@@ -138,6 +170,10 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
         if (out_signal) {
             *out_signal = 0;
         }
+        if (g_exit_requested) {
+            g_exit_requested = 0;
+            return (int)g_exit_status;
+        }
         return rc;
     } else {
         int sig = (int)g_crash_signal;
@@ -146,6 +182,13 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
             sigaction(handled[i], &old[i], NULL);
         }
         sigaltstack(&old_stack, NULL);
+        if (g_exit_requested) {
+            g_exit_requested = 0;
+            if (out_signal) {
+                *out_signal = 0;
+            }
+            return (int)g_exit_status;
+        }
         if (out_signal) {
             *out_signal = sig;
         }
