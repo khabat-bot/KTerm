@@ -60,7 +60,7 @@ index 062646e2..194d6d07 100644
              }
          } else
            sk = sk_discard;
-+        if (s->data_offset == 0)
++        if (s->data_offset == 0 && s->sh_type != SHT_LINKEDIT)
 +          continue;
          s->prev = mo->sk_to_sect[sk].s;
          mo->sk_to_sect[sk].s = s;
