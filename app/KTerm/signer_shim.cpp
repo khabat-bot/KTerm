@@ -129,6 +129,41 @@ extern "C" int kterm_zsign_check(const void *p12, size_t p12_len, const char *pa
     return rc;
 }
 
+// Describes the imported certificate and the app's provisioning profile, for `cert`.
+// Returns 0 on success.
+extern "C" int kterm_zsign_identity_info(const void *p12, size_t p12_len, const char *password,
+                                         const void *profile, size_t profile_len,
+                                         char *out, size_t outlen) {
+    if (out != NULL && outlen > 0) {
+        out[0] = '\0';
+    }
+    if (p12 == NULL || p12_len == 0 || profile == NULL || profile_len == 0) {
+        SetError(out, outlen, "Missing certificate data or provisioning profile.");
+        return 1;
+    }
+    ZLog::SetLogLever(ZLog::E_WARN);
+    std::string p12Data((const char *)p12, p12_len);
+    std::string profileData((const char *)profile, profile_len);
+    int rc = 1;
+    CaptureBegin();
+    {
+        ZSignAsset asset;
+        if (asset.InitData("", p12Data, profileData, "", password ? password : "", false, true, true)) {
+            std::string text = "team=" + asset.m_strTeamId +
+                               " profile-app-id=" + asset.m_strApplicationId +
+                               " cert-cn=" + asset.m_strSubjectCN;
+            SetError(out, outlen, text);
+            rc = 0;
+        }
+    }
+    std::string log = CleanLog(CaptureEnd());
+    std::fill(p12Data.begin(), p12Data.end(), 0);
+    if (rc != 0) {
+        SetError(out, outlen, log.empty() ? "Could not read the certificate or provisioning profile." : log);
+    }
+    return rc;
+}
+
 // Signs the Mach-O at `path` in place. The caller must pass a copy and then write the
 // signed bytes to a fresh file with write() before it loads the file (zsign writes through
 // a shared writable mmap, and iOS will not load a file whose pages were mapped writable).
@@ -157,8 +192,22 @@ extern "C" int kterm_zsign_sign(const char *path, const char *identifier,
             ZLog::Error(">>> This file is not a Mach-O file that KTerm can sign.\n");
         } else if (!asset.InitData("", p12Data, profileData, "", password ? password : "", false, true, true)) {
             // InitData already logged the reason.
-        } else if (macho.Sign(&asset, true, identifier ? identifier : "", "", "", "")) {
-            rc = 0; // Sign unmapped and wrote the file.
+        } else {
+            // A free-team local provisioning profile is matched by amfid using
+            // <team>.<signature identifier> against application-identifier. Use the
+            // profile's own identifier suffix so a renamed/resigned install still matches.
+            std::string signIdentifier = identifier ? identifier : "";
+            std::string prefix = asset.m_strTeamId + ".";
+            if (!asset.m_strTeamId.empty()
+                && asset.m_strApplicationId.compare(0, prefix.size(), prefix) == 0) {
+                std::string fromProfile = asset.m_strApplicationId.substr(prefix.size());
+                if (!fromProfile.empty()) {
+                    signIdentifier = fromProfile;
+                }
+            }
+            if (macho.Sign(&asset, true, signIdentifier, "", "", "")) {
+                rc = 0; // Sign unmapped and wrote the file.
+            }
         }
         if (rc != 0) {
             macho.Free();

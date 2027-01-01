@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 enum TerminalOutputStyle {
     case normal
@@ -766,6 +767,8 @@ final class ConsoleModel {
                 } else {
                     lines.append("  Works for this install: yes")
                 }
+                lines.append("  Details: \(signer.identityInfo())")
+                lines.append("  Bundle id: \(Bundle.main.bundleIdentifier ?? "none")")
             }
             lines.append("")
             lines.append(certHelpText())
@@ -1230,7 +1233,7 @@ final class ConsoleModel {
         guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_LOCAL) else {
             let message = dlerrorText()
             DispatchQueue.main.async {
-                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message, signingFailure: signingFailure))
+                self.appendLine(self.dlopenFailureMessage(fileName: fileName, error: message, signingFailure: signingFailure, signedPath: loadPath))
                 self.finishRun()
             }
             return
@@ -1367,11 +1370,27 @@ final class ConsoleModel {
         return lower.contains("signature") || lower.contains("cdhash") || lower.contains("code sign")
     }
 
-    private func dlopenFailureMessage(fileName: String, error: String, signingFailure: String?) -> String {
+    private func staticCodeCheck(_ path: String) -> String {
+        var code: SecStaticCode?
+        let url = URL(fileURLWithPath: path) as CFURL
+        let createStatus = SecStaticCodeCreateWithPath(url, SecCSFlags(rawValue: 0), &code)
+        guard createStatus == errSecSuccess, let code = code else {
+            return "could not open the signed file (OSStatus \(createStatus))"
+        }
+        let status = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: 0), nil)
+        if status == errSecSuccess { return "valid" }
+        let message = SecCopyErrorMessageString(status, nil) as String? ?? "unknown error"
+        return "\(message) (OSStatus \(status))"
+    }
+
+    private func dlopenFailureMessage(fileName: String, error: String, signingFailure: String?, signedPath: String?) -> String {
         let flags = readRuntimeFlags()
         var lines: [String] = []
         lines.append("Could not load \(fileName).")
         lines.append("System error: \(error)")
+        if signingFailure == nil, let signedPath = signedPath {
+            lines.append("Signed file check: \(staticCodeCheck(signedPath))")
+        }
         lines.append("")
 
         if let signingFailure = signingFailure {

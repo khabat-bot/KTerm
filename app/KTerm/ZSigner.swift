@@ -9,6 +9,13 @@ private func kterm_zsign_check(
     _ err: UnsafeMutablePointer<CChar>?, _ errLen: Int
 ) -> Int32
 
+@_silgen_name("kterm_zsign_identity_info")
+private func kterm_zsign_identity_info(
+    _ p12: UnsafeRawPointer?, _ p12Len: Int, _ password: UnsafePointer<CChar>?,
+    _ profile: UnsafeRawPointer?, _ profileLen: Int,
+    _ out: UnsafeMutablePointer<CChar>?, _ outLen: Int
+) -> Int32
+
 @_silgen_name("kterm_zsign_sign")
 private func kterm_zsign_sign(
     _ path: UnsafePointer<CChar>?, _ identifier: UnsafePointer<CChar>?,
@@ -72,6 +79,32 @@ final class ZSigner {
         if rc == 0 { return nil }
         let message = String(cString: err)
         return message.isEmpty ? "The certificate does not match this install of KTerm." : message
+    }
+
+    // Certificate and profile details shown by `cert`, to diagnose a signature iOS refuses.
+    func identityInfo() -> String {
+        guard let identity = loadIdentity() else {
+            return "no certificate imported"
+        }
+        guard let profile = try? embeddedProfileData() else {
+            return "no embedded provisioning profile"
+        }
+        var out = [CChar](repeating: 0, count: 1024)
+        let rc: Int32 = identity.p12.withUnsafeBytes { p12Raw in
+            profile.withUnsafeBytes { profileRaw in
+                identity.password.withCString { passwordC in
+                    out.withUnsafeMutableBufferPointer { outBuf in
+                        kterm_zsign_identity_info(
+                            p12Raw.baseAddress, identity.p12.count, passwordC,
+                            profileRaw.baseAddress, profile.count,
+                            outBuf.baseAddress, outBuf.count
+                        )
+                    }
+                }
+            }
+        }
+        let text = String(cString: out)
+        return text.isEmpty ? (rc == 0 ? "unknown" : "could not read the certificate") : text
     }
 
     private func loadIdentity() -> StoredIdentity? {
