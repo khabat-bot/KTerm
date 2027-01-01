@@ -160,7 +160,27 @@ int main(void) {
     check(kterm_set_pty_size(master, 9, 31) == 0, "kterm_set_pty_size failed");
     memset(&size, 0, sizeof(size));
     check(ioctl(slave, TIOCGWINSZ, &size) == 0, "TIOCGWINSZ after resize failed");
-    check(size.ws_row == 9 && size.ws_col == 31, "resized pty size is wrong");
+    if (size.ws_row != 9 || size.ws_col != 31) {
+        char message[96];
+        snprintf(message, sizeof(message), "resized pty size is wrong: %u x %u", size.ws_row, size.ws_col);
+        fail(message);
+    }
+
+    int testMaster = master;
+    g_test_winch = 0;
+    pthread_t resizer;
+    check(pthread_create(&resizer, NULL, resize_thread, &testMaster) == 0, "pthread_create failed");
+    int signalOut = 0;
+    int winchResult = kterm_run_guarded(winch_entry, 0, NULL, &signalOut);
+    pthread_join(resizer, NULL);
+    check(winchResult == 0 && signalOut == 0, "resize did not deliver SIGWINCH");
+    memset(&size, 0, sizeof(size));
+    check(ioctl(slave, TIOCGWINSZ, &size) == 0, "TIOCGWINSZ after SIGWINCH resize failed");
+    if (size.ws_row != 30 || size.ws_col != 100) {
+        char message[96];
+        snprintf(message, sizeof(message), "resize thread did not update pty size: %u x %u", size.ws_row, size.ws_col);
+        fail(message);
+    }
 
     pid_t child = fork();
     if (child < 0) {
@@ -174,7 +194,7 @@ int main(void) {
         struct winsize childSize;
         memset(&childSize, 0, sizeof(childSize));
         if (ioctl(STDIN_FILENO, TIOCGWINSZ, &childSize) != 0
-            || childSize.ws_row != 9 || childSize.ws_col != 31) {
+            || childSize.ws_row != 30 || childSize.ws_col != 100) {
             _exit(12);
         }
         struct termios childAttributes;
@@ -186,18 +206,6 @@ int main(void) {
     int status = 0;
     check(waitpid(child, &status, 0) == child, "waitpid failed for tty child");
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "child did not see stdio as a terminal");
-
-    int testMaster = master;
-    g_test_winch = 0;
-    pthread_t resizer;
-    check(pthread_create(&resizer, NULL, resize_thread, &testMaster) == 0, "pthread_create failed");
-    int signalOut = 0;
-    int winchResult = kterm_run_guarded(winch_entry, 0, NULL, &signalOut);
-    pthread_join(resizer, NULL);
-    check(winchResult == 0 && signalOut == 0, "resize did not deliver SIGWINCH");
-    memset(&size, 0, sizeof(size));
-    ioctl(slave, TIOCGWINSZ, &size);
-    check(size.ws_row == 30 && size.ws_col == 100, "resize thread did not update pty size");
 
     const char *vimPath = find_executable("/usr/bin/vim", "/usr/bin/vi");
     check(vimPath != NULL, "vim was not found on this machine");
