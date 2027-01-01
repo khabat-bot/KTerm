@@ -63,6 +63,16 @@ jobs:
           xcrun swiftc app/KTerm/Shell.swift sample/shell/main.swift -o build/shell-test
           build/shell-test
 
+      - name: Test pseudo terminal and vim terminal detection
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          HOST_CC="$(xcrun --sdk macosx -f clang)"
+          HOST_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          "$HOST_CC" -isysroot "$HOST_SDK" -O2 -I app/KTerm \
+            app/KTerm/crash_guard.c sample/pty/main.c -o build/pty-test
+          build/pty-test
+
       - name: Build app and unsigned IPA
         run: bash scripts/build.sh
 

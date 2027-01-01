@@ -40,6 +40,12 @@ private func kterm_open_output_pty(
 @_silgen_name("kterm_set_pty_size")
 private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
+@_silgen_name("kterm_program_force_tty")
+private func kterm_program_force_tty(_ imageHeader: UnsafeRawPointer?) -> Int32
+
+@_silgen_name("kterm_program_clear_forced_tty")
+private func kterm_program_clear_forced_tty()
+
 @_silgen_name("kterm_rebind_program_exit")
 @discardableResult
 private func kterm_rebind_program_exit(_ imageHeader: UnsafeRawPointer?) -> Int32
@@ -1620,6 +1626,7 @@ final class ConsoleModel {
 
     private func startProgram(url: URL, argv: [String]) {
         let fileName = url.lastPathComponent
+        kterm_program_clear_forced_tty()
         runStarting = true
         isRunning = true
         session = nil
@@ -1645,7 +1652,12 @@ final class ConsoleModel {
         }
     }
 
-    private func configureProgramEnvironment(_ env: EnvironmentGuard, documents: URL, workingDirectory: String) {
+    private func configureProgramEnvironment(
+        _ env: EnvironmentGuard,
+        documents: URL,
+        workingDirectory: String,
+        programName: String
+    ) {
         let fm = FileManager.default
         let binPath = documents.appendingPathComponent("bin", isDirectory: true).path
         env.set("PATH", binPath + ":/usr/bin:/bin:/usr/sbin:/sbin")
@@ -1654,6 +1666,12 @@ final class ConsoleModel {
         env.set("TERM", "xterm-256color")
         env.set("LANG", "en_US.UTF-8")
         env.remove("NO_COLOR")
+        // coreutils pwd defaults to -P, which walks above KTerm's container
+        // where the iOS sandbox denies opendir(".."). POSIXLY_CORRECT makes
+        // plain pwd use the logical PWD that KTerm already sets.
+        if programName == "pwd" {
+            env.set("POSIXLY_CORRECT", "1")
+        }
 
         let terminfo = documents.appendingPathComponent("usr/share/terminfo", isDirectory: true).path
         if fm.fileExists(atPath: terminfo) {
@@ -1746,7 +1764,12 @@ final class ConsoleModel {
         let fm = FileManager.default
         let docs = URL(fileURLWithPath: documentsPath)
         let envGuard = EnvironmentGuard()
-        configureProgramEnvironment(envGuard, documents: docs, workingDirectory: workingDirectory)
+        configureProgramEnvironment(
+            envGuard,
+            documents: docs,
+            workingDirectory: workingDirectory,
+            programName: fileName
+        )
         defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)
         var loadPath = originalPath
@@ -1835,10 +1858,13 @@ final class ConsoleModel {
         }
 
         let loadedCount = _dyld_image_count()
+        var newImageHeaders: [UnsafeRawPointer] = []
         if imageCountBefore < loadedCount {
             for index in imageCountBefore..<loadedCount {
                 if let header = _dyld_get_image_header(index) {
-                    kterm_rebind_program_exit(UnsafeRawPointer(header))
+                    let pointer = UnsafeRawPointer(header)
+                    newImageHeaders.append(pointer)
+                    kterm_rebind_program_exit(pointer)
                 }
             }
         }
@@ -1875,6 +1901,7 @@ final class ConsoleModel {
         var stdinRead: Int32 = -1
         var stdinWrite: Int32 = -1
         var usingBidirectionalPty = false
+        var usingPty = false
         var inputMaster: Int32 = -1
 
         if useBidirectionalPty,
@@ -1882,6 +1909,7 @@ final class ConsoleModel {
             inputMaster = dup(outputRead)
             if inputMaster >= 0 {
                 usingBidirectionalPty = true
+                usingPty = true
             } else {
                 close(outputRead)
                 close(outputWrite)
@@ -1902,21 +1930,22 @@ final class ConsoleModel {
             }
             stdinRead = stdinPipe.read
             stdinWrite = stdinPipe.write
-            if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
-                if let fallback = makePipe() {
-                    outputRead = fallback.read
-                    outputWrite = fallback.write
-                } else {
-                    let err = errno
-                    close(stdinPipe.read)
-                    close(stdinPipe.write)
-                    dlclose(handle)
-                    DispatchQueue.main.async {
-                        self.appendLine("Could not create an output terminal for the program (errno \(err)).")
-                        self.finishRun()
-                    }
-                    return
+            if !useBidirectionalPty,
+               kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) == 0 {
+                usingPty = true
+            } else if let fallback = makePipe() {
+                outputRead = fallback.read
+                outputWrite = fallback.write
+            } else {
+                let err = errno
+                close(stdinPipe.read)
+                close(stdinPipe.write)
+                dlclose(handle)
+                DispatchQueue.main.async {
+                    self.appendLine("Could not create an output terminal for the program (errno \(err)).")
+                    self.finishRun()
                 }
+                return
             }
         }
 
@@ -1969,6 +1998,12 @@ final class ConsoleModel {
             stdoutRead: outputRead
         )
 
+        if !usingPty {
+            for header in newImageHeaders {
+                _ = kterm_program_force_tty(header)
+            }
+        }
+
         DispatchQueue.main.sync {
             self.session = current
             let latestSize = self.currentTerminalSize()
@@ -1992,6 +2027,7 @@ final class ConsoleModel {
         let changedDirectory = fm.changeCurrentDirectoryPath(workingDirectory)
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+        kterm_program_clear_forced_tty()
         if changedDirectory {
             fm.changeCurrentDirectoryPath(previousDirectory)
         }

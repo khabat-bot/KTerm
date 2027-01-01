@@ -2,13 +2,18 @@
 #include "litehook.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#ifdef __APPLE__
+#include <sys/ttycom.h>
+#endif
 #include <termios.h>
 #include <unistd.h>
 
@@ -24,6 +29,10 @@ static volatile sig_atomic_t g_exit_status = 0;
 static volatile sig_atomic_t g_program_active = 0;
 static volatile sig_atomic_t g_pending_interrupt = 0;
 static pthread_t g_program_thread;
+
+static int g_fallback_tty_active = 0;
+static int g_fallback_rows = 24;
+static int g_fallback_columns = 80;
 
 static void kterm_program_exit(int status) {
     fflush(NULL);
@@ -69,25 +78,67 @@ void kterm_clear_pending_interrupt(void) {
     g_pending_interrupt = 0;
 }
 
+static int kterm_clamp_dimension(int value) {
+    if (value < 1) {
+        return 1;
+    }
+    if (value > 65535) {
+        return 65535;
+    }
+    return value;
+}
+
+static int kterm_set_winsize_raw(int fd, int rows, int columns) {
+    if (fd < 0) {
+        return -1;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)kterm_clamp_dimension(rows);
+    ws.ws_col = (unsigned short)kterm_clamp_dimension(columns);
+    return ioctl(fd, TIOCSWINSZ, &ws);
+}
+
 int kterm_set_pty_size(int fd, int rows, int columns) {
     if (fd < 0) {
         return -1;
     }
-    if (rows < 1) {
-        rows = 1;
-    } else if (rows > 65535) {
-        rows = 65535;
+    int clampedRows = kterm_clamp_dimension(rows);
+    int clampedColumns = kterm_clamp_dimension(columns);
+    if (g_fallback_tty_active) {
+        g_fallback_rows = clampedRows;
+        g_fallback_columns = clampedColumns;
+        if (g_program_active) {
+            pthread_kill(g_program_thread, SIGWINCH);
+        }
+        return 0;
     }
-    if (columns < 1) {
-        columns = 1;
-    } else if (columns > 65535) {
-        columns = 65535;
+    int result = kterm_set_winsize_raw(fd, clampedRows, clampedColumns);
+    if (result == 0 && g_program_active) {
+        pthread_kill(g_program_thread, SIGWINCH);
     }
-    struct winsize ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.ws_row = (unsigned short)rows;
-    ws.ws_col = (unsigned short)columns;
-    return ioctl(fd, TIOCSWINSZ, &ws);
+    return result;
+}
+
+static int kterm_pty_slave_name(int master, char *buffer, size_t length) {
+    if (buffer == NULL || length < 128) {
+        return -1;
+    }
+#ifdef TIOCPTYGNAME
+    /* Apple's ptsname_r() calls stat() on the slave path after this ioctl,
+     * which the iOS sandbox refuses. Ask the kernel for the name directly. */
+    memset(buffer, 0, length);
+    if (ioctl(master, TIOCPTYGNAME, buffer) == 0 && buffer[0] != '\0') {
+        buffer[length - 1] = '\0';
+        return 0;
+    }
+#endif
+    const char *name = ptsname(master);
+    if (name == NULL || name[0] == '\0') {
+        return -1;
+    }
+    snprintf(buffer, length, "%s", name);
+    return 0;
 }
 
 int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) {
@@ -105,13 +156,16 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) 
      * even when the pty is usable, so try to open the slave regardless. */
     grantpt(master);
     unlockpt(master);
-    const char *name = ptsname(master);
-    if (name == NULL) {
+    char name[128];
+    if (kterm_pty_slave_name(master, name, sizeof(name)) != 0) {
         close(master);
         return -1;
     }
     int slave = open(name, O_RDWR | O_NOCTTY);
-    if (slave < 0) {
+    if (slave < 0 || !isatty(slave)) {
+        if (slave >= 0) {
+            close(slave);
+        }
         close(master);
         return -1;
     }
@@ -124,10 +178,141 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) 
         tio.c_cflag |= CS8;
         tcsetattr(slave, TCSANOW, &tio);
     }
-    kterm_set_pty_size(slave, rows, columns);
+    kterm_set_winsize_raw(master, rows, columns);
+    kterm_set_winsize_raw(slave, rows, columns);
     *masterOut = master;
     *slaveOut = slave;
     return 0;
+}
+
+/* When no pty could be opened, KTerm falls back to pipes. Make the loaded
+ * program image see fds 0-2 as a terminal so editors such as vim and nano
+ * run with their normal full-screen UI and colors. */
+
+static int (*g_real_isatty)(int) = NULL;
+static int (*g_real_tcgetattr)(int, struct termios *) = NULL;
+static int (*g_real_tcsetattr)(int, int, const struct termios *) = NULL;
+static int (*g_real_tcflush)(int, int) = NULL;
+static int (*g_real_tcdrain)(int) = NULL;
+static int (*g_real_ioctl)(int, unsigned long, ...) = NULL;
+
+static int kterm_program_isatty(int fd) {
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        return 1;
+    }
+    if (g_real_isatty == NULL) {
+        g_real_isatty = (int (*)(int))dlsym(RTLD_DEFAULT, "isatty");
+    }
+    return g_real_isatty ? g_real_isatty(fd) : 0;
+}
+
+static int kterm_program_tcgetattr(int fd, struct termios *termiosPointer) {
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        if (termiosPointer == NULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        memset(termiosPointer, 0, sizeof(*termiosPointer));
+        termiosPointer->c_cflag = CS8 | CREAD | CLOCAL;
+        termiosPointer->c_cc[VMIN] = 1;
+        termiosPointer->c_cc[VTIME] = 0;
+        return 0;
+    }
+    if (g_real_tcgetattr == NULL) {
+        g_real_tcgetattr = (int (*)(int, struct termios *))dlsym(RTLD_DEFAULT, "tcgetattr");
+    }
+    return g_real_tcgetattr ? g_real_tcgetattr(fd, termiosPointer) : -1;
+}
+
+static int kterm_program_tcsetattr(int fd, int optionalActions, const struct termios *termiosPointer) {
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        return 0;
+    }
+    if (g_real_tcsetattr == NULL) {
+        g_real_tcsetattr = (int (*)(int, int, const struct termios *))dlsym(RTLD_DEFAULT, "tcsetattr");
+    }
+    return g_real_tcsetattr ? g_real_tcsetattr(fd, optionalActions, termiosPointer) : -1;
+}
+
+static int kterm_program_tcflush(int fd, int queueSelector) {
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        return 0;
+    }
+    if (g_real_tcflush == NULL) {
+        g_real_tcflush = (int (*)(int, int))dlsym(RTLD_DEFAULT, "tcflush");
+    }
+    return g_real_tcflush ? g_real_tcflush(fd, queueSelector) : -1;
+}
+
+static int kterm_program_tcdrain(int fd) {
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        return 0;
+    }
+    if (g_real_tcdrain == NULL) {
+        g_real_tcdrain = (int (*)(int))dlsym(RTLD_DEFAULT, "tcdrain");
+    }
+    return g_real_tcdrain ? g_real_tcdrain(fd) : -1;
+}
+
+static int kterm_program_ioctl(int fd, unsigned long request, ...) {
+    va_list arguments;
+    va_start(arguments, request);
+    void *argument = va_arg(arguments, void *);
+    va_end(arguments);
+    if (g_fallback_tty_active && fd >= 0 && fd <= 2) {
+        if (request == TIOCGWINSZ) {
+            if (argument != NULL) {
+                struct winsize ws;
+                memset(&ws, 0, sizeof(ws));
+                ws.ws_row = (unsigned short)kterm_clamp_dimension(g_fallback_rows);
+                ws.ws_col = (unsigned short)kterm_clamp_dimension(g_fallback_columns);
+                memcpy(argument, &ws, sizeof(ws));
+            }
+            return 0;
+        }
+        if (request == TIOCSWINSZ) {
+            return 0;
+        }
+    }
+    if (g_real_ioctl == NULL) {
+        g_real_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_DEFAULT, "ioctl");
+    }
+    if (g_real_ioctl == NULL) {
+        errno = ENOTTY;
+        return -1;
+    }
+    return g_real_ioctl(fd, request, argument);
+}
+
+int kterm_program_force_tty(const void *imageHeader) {
+    if (imageHeader == NULL) {
+        return -1;
+    }
+    g_fallback_tty_active = 1;
+    static const struct {
+        const char *name;
+        void *replacement;
+    } hooks[] = {
+        { "isatty", (void *)kterm_program_isatty },
+        { "tcgetattr", (void *)kterm_program_tcgetattr },
+        { "tcsetattr", (void *)kterm_program_tcsetattr },
+        { "tcflush", (void *)kterm_program_tcflush },
+        { "tcdrain", (void *)kterm_program_tcdrain },
+        { "ioctl", (void *)kterm_program_ioctl },
+    };
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        void *realSymbol = dlsym(RTLD_DEFAULT, hooks[i].name);
+        if (realSymbol == NULL) {
+            continue;
+        }
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realSymbol,
+                               hooks[i].replacement, NULL);
+    }
+    return 0;
+}
+
+void kterm_program_clear_forced_tty(void) {
+    g_fallback_tty_active = 0;
 }
 
 int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *out_signal) {
@@ -135,6 +320,8 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
     const int count = (int)(sizeof(handled) / sizeof(handled[0]));
     struct sigaction sa;
     struct sigaction old[7];
+    struct sigaction oldWinch;
+    int haveOldWinch;
     stack_t old_stack;
     stack_t new_stack;
     static char alt_stack_memory[64 * 1024];
@@ -152,6 +339,8 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
     for (int i = 0; i < count; i++) {
         sigaction(handled[i], &sa, &old[i]);
     }
+    memset(&oldWinch, 0, sizeof(oldWinch));
+    haveOldWinch = sigaction(SIGWINCH, NULL, &oldWinch) == 0;
 
     g_program_thread = pthread_self();
     g_program_active = 1;
@@ -168,6 +357,9 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
         for (int i = 0; i < count; i++) {
             sigaction(handled[i], &old[i], NULL);
         }
+        if (haveOldWinch) {
+            sigaction(SIGWINCH, &oldWinch, NULL);
+        }
         sigaltstack(&old_stack, NULL);
         if (out_signal) {
             *out_signal = 0;
@@ -182,6 +374,9 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
         g_program_active = 0;
         for (int i = 0; i < count; i++) {
             sigaction(handled[i], &old[i], NULL);
+        }
+        if (haveOldWinch) {
+            sigaction(SIGWINCH, &oldWinch, NULL);
         }
         sigaltstack(&old_stack, NULL);
         if (g_exit_requested) {

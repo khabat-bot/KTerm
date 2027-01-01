@@ -416,6 +416,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
     private let copyMenuView = TerminalCopyMenuView()
+    private let showKeyboardButton = UIButton(type: .system)
     private let ansiRenderer = TerminalAnsiRenderer()
 
     private var fontSize: CGFloat = TerminalSettings.fontSize
@@ -524,6 +525,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             name: UIResponder.keyboardDidShowNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardDidHide(_:)),
+            name: UIResponder.keyboardDidHideNotification,
+            object: nil
+        )
         model.start()
     }
 
@@ -534,6 +541,16 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     @objc private func keyboardDidShow(_ notification: Notification) {
         suppressKeyboardExtras()
         syncCopyMenu()
+        showKeyboardButton.isHidden = true
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
+    }
+
+    @objc private func keyboardDidHide(_ notification: Notification) {
+        syncCopyMenu()
+        showKeyboardButton.isHidden = false
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -542,6 +559,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if !textView.isFirstResponder {
             textView.becomeFirstResponder()
         }
+        showKeyboardButton.isHidden = textView.isFirstResponder
         syncCopyMenu()
         updateTerminalSize()
     }
@@ -578,6 +596,24 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.text = ""
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
+
+        showKeyboardButton.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        if let keyboardIcon = UIImage(systemName: "keyboard", withConfiguration: symbolConfig) {
+            showKeyboardButton.setImage(keyboardIcon, for: .normal)
+        } else {
+            showKeyboardButton.setTitle("Show", for: .normal)
+            showKeyboardButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        }
+        showKeyboardButton.tintColor = .white
+        showKeyboardButton.backgroundColor = barBackground.withAlphaComponent(0.92)
+        showKeyboardButton.layer.cornerRadius = 12
+        showKeyboardButton.layer.borderWidth = 0.5
+        showKeyboardButton.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        showKeyboardButton.accessibilityLabel = "Show keyboard"
+        showKeyboardButton.isHidden = true
+        showKeyboardButton.addTarget(self, action: #selector(showKeyboardTapped), for: .touchUpInside)
+        view.addSubview(showKeyboardButton)
 
         copyMenuView.copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
         copyMenuView.isHidden = true
@@ -656,6 +692,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ("→", #selector(rightTapped), "Cursor right"),
             ("Tab", #selector(tabTapped), "Tab complete"),
             ("Paste", #selector(pasteTapped), "Paste clipboard"),
+            ("Hide", #selector(hideKeyboardTapped), "Hide keyboard"),
             ("Settings", #selector(settingsTapped), "Settings"),
         ]
         for (title, action, label) in keys {
@@ -699,7 +736,26 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            showKeyboardButton.widthAnchor.constraint(equalToConstant: 44),
+            showKeyboardButton.heightAnchor.constraint(equalToConstant: 44),
+            showKeyboardButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
+            showKeyboardButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -16),
         ])
+    }
+
+    // MARK: - Keyboard
+
+    @objc private func hideKeyboardTapped() {
+        clearCtrlPending()
+        textView.resignFirstResponder()
+    }
+
+    @objc private func showKeyboardTapped() {
+        clearCtrlPending()
+        view.layoutIfNeeded()
+        if textView.becomeFirstResponder() {
+            showKeyboardButton.isHidden = true
+        }
     }
 
     // MARK: - Settings and terminal size
@@ -1059,6 +1115,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.selectedRange = NSRange(location: 0, length: 0)
             textView.setContentOffset(.zero, animated: false)
             ensureFirstResponder()
+            view.layoutIfNeeded()
+            updateTerminalSize(force: true)
         } else {
             guard interactiveMode else { return }
             interactiveMode = false
@@ -1089,6 +1147,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 scheduleScrollToBottom()
             }
             ensureFirstResponder()
+            view.layoutIfNeeded()
+            updateTerminalSize(force: true)
         }
     }
 
