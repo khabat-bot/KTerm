@@ -305,6 +305,13 @@ final class Shell {
         Shell.shellCommands.contains(word.lowercased())
     }
 
+    // Names that can start a command line, for Tab completion.
+    func commandCompletionNames() -> [String] {
+        var names = Shell.shellCommands.union(Shell.appCommands)
+        names.formUnion(["edit", "nano", "curl", "wget"])
+        return names.sorted()
+    }
+
     // A bare name runs from Documents/bin. "./name" runs from the current folder.
     // Returns nil when nothing matches or the path is outside Documents.
     func executableURL(forCommand word: String) -> URL? {

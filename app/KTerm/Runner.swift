@@ -619,6 +619,31 @@ final class ConsoleModel {
         emitLine("^C")
     }
 
+    func commandCompletions(for prefix: String) -> [String] {
+        let typed = prefix.lowercased()
+        var names = Set(shell.commandCompletionNames())
+        let bin = shell.documentsURL.appendingPathComponent("bin", isDirectory: true)
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(
+            at: bin,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) {
+            for url in urls {
+                let name = url.lastPathComponent
+                if name.hasPrefix(".") && !typed.hasPrefix(".") {
+                    continue
+                }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                    continue
+                }
+                names.insert(name)
+            }
+        }
+        return names.filter { $0.lowercased().hasPrefix(typed) }.sorted()
+    }
+
     func completionCandidates(for prefix: String) -> [String] {
         let fm = FileManager.default
         let docs = shell.documentsURL

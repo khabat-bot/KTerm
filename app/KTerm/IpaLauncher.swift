@@ -259,6 +259,12 @@ final class IpaLauncher: NSObject {
         }
         overlayWindow?.isHidden = true
 
+        // Bring the terminal window back before stopping guest code, so the
+        // scene always has a visible host window.
+        if let window = SceneDelegate.current?.window {
+            window.isHidden = false
+            window.makeKeyAndVisible()
+        }
         kterm_guest_ui_stop()
         kterm_guest_hooks_deactivate()
         prepared = nil

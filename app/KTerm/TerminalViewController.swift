@@ -34,7 +34,7 @@ private final class TerminalKeyButton: UIButton {
 private let kTerminalBlinkAttribute = NSAttributedString.Key("KTermTerminalBlink")
 
 // Blink SGR state stored on attributed runs so the view can toggle them.
-private final class TerminalBlinkState: NSObject {
+private final class TerminalBlinkState: NSObject, NSCopying {
     let foreground: UIColor
     let background: UIColor?
     let hiddenColor: UIColor
@@ -46,82 +46,9 @@ private final class TerminalBlinkState: NSObject {
         self.hiddenColor = hiddenColor
         self.rapid = rapid
     }
-}
 
-// Completion candidates shown under the input line, without adding output lines.
-private final class TerminalCompletionPanel: UIView {
-    private let scrollView = UIScrollView()
-    private let label = UILabel()
-    private let padding: CGFloat = 10
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.08, alpha: 0.98)
-        layer.cornerRadius = 12
-        layer.borderWidth = 0.5
-        layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
-        clipsToBounds = true
-
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.showsVerticalScrollIndicator = true
-        scrollView.indicatorStyle = .white
-        scrollView.alwaysBounceVertical = false
-        addSubview(scrollView)
-
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.numberOfLines = 0
-        label.lineBreakMode = .byClipping
-        scrollView.addSubview(label)
-
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
-            label.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: padding),
-            label.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -padding),
-            label.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: padding),
-            label.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -padding),
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    func update(candidates: [String], maxWidth: CGFloat, textColor: UIColor, folderColor: UIColor) -> CGFloat {
-        let font = UIFont(name: "Menlo-Regular", size: 13) ?? UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
-        let itemWidth = candidates.map { ($0 as NSString).size(withAttributes: measureAttributes).width }.max() ?? 0
-        let gap: CGFloat = 16
-        let contentWidth = max(60, maxWidth - padding * 2)
-        let columns = max(1, min(candidates.count, Int((contentWidth + gap) / max(1, itemWidth + gap))))
-        let cellWidth = itemWidth + gap
-        let rowCount = (candidates.count + columns - 1) / columns
-        let result = NSMutableAttributedString()
-        for row in 0..<rowCount {
-            for column in 0..<columns {
-                let index = row * columns + column
-                guard index < candidates.count else { break }
-                let item = candidates[index]
-                let color = item.hasSuffix("/") ? folderColor : textColor
-                result.append(NSAttributedString(string: item, attributes: [.font: font, .foregroundColor: color]))
-                if column < columns - 1 && index < candidates.count - 1 {
-                    let used = (item as NSString).size(withAttributes: measureAttributes).width
-                    let spaces = max(1, Int(ceil((cellWidth - used) / font.pointSize)))
-                    result.append(NSAttributedString(string: String(repeating: " ", count: spaces), attributes: measureAttributes))
-                }
-            }
-            if row < rowCount - 1 {
-                result.append(NSAttributedString(string: "\n", attributes: measureAttributes))
-            }
-        }
-        label.preferredMaxLayoutWidth = contentWidth
-        label.attributedText = result
-        accessibilityLabel = "Completions: " + candidates.joined(separator: ", ")
-        let measured = label.sizeThatFits(CGSize(width: contentWidth, height: CGFloat.greatestFiniteMagnitude)).height
-        return max(44, min(140, ceil(measured) + padding * 2))
+    func copy(with zone: NSZone?) -> Any {
+        self
     }
 }
 
@@ -594,15 +521,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private var ctrlPending = false
 
-    private var blinkTimer: Timer?
+    private var blinkTimer: DispatchSourceTimer?
     private var blinkTick = 0
-    private var completionPanel: TerminalCompletionPanel?
-    private let completionPanelGap: CGFloat = 6
-
-    private let commandNames = [
-        "cat", "cd", "cert", "clear", "cp", "echo", "help", "host",
-        "ls", "mkdir", "mv", "nslookup", "ping", "pwd", "rm", "run", "touch"
-    ]
+    private var blinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
+    private var completionDisplayRange: NSRange?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -637,7 +559,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     deinit {
-        blinkTimer?.invalidate()
+        blinkTimer?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -843,6 +765,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func applyFontSize(_ size: CGFloat) {
         let clamped = TerminalSettings.clamp(size)
         guard abs(clamped - fontSize) > 0.01 else { return }
+        clearCompletionDisplay()
         fontSize = clamped
         TerminalSettings.fontSize = clamped
 
@@ -947,56 +870,48 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func ensureBlinkTimer() {
         guard blinkTimer == nil else { return }
         blinkTick = 0
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
             self?.advanceBlink()
         }
-        RunLoop.main.add(timer, forMode: .common)
+        timer.resume()
         blinkTimer = timer
     }
 
     private func stopBlinkTimer() {
-        blinkTimer?.invalidate()
+        blinkTimer?.cancel()
         blinkTimer = nil
         blinkTick = 0
     }
 
     private func advanceBlink() {
-        let storage = textView.textStorage
-        let length = storage.length
-        guard length > 0 else {
+        guard !blinkRuns.isEmpty, textView.textStorage.length > 0 else {
             stopBlinkTimer()
             return
         }
         blinkTick += 1
-        var updates: [(NSRange, TerminalBlinkState)] = []
-        storage.enumerateAttribute(
-            kTerminalBlinkAttribute,
-            in: NSRange(location: 0, length: length),
-            options: []
-        ) { value, range, _ in
-            if let state = value as? TerminalBlinkState {
-                updates.append((range, state))
-            }
-        }
-        guard !updates.isEmpty else {
-            stopBlinkTimer()
-            return
-        }
-        applyBlinkUpdates(updates, tick: blinkTick)
+        applyBlinkUpdates(blinkRuns, tick: blinkTick)
     }
 
-    private func applyBlinkUpdates(_ updates: [(NSRange, TerminalBlinkState)], tick: Int) {
+    private func applyBlinkUpdates(_ updates: [(range: NSRange, state: TerminalBlinkState)], tick: Int) {
         guard !updates.isEmpty else { return }
         let storage = textView.textStorage
         let length = storage.length
         isMutatingText = true
         storage.beginEditing()
-        for (range, state) in updates {
+        for update in updates {
+            let range = update.range
+            let state = update.state
             guard range.location < length else { continue }
             let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
             if blinkIsHidden(state, tick: tick) {
                 storage.addAttribute(.foregroundColor, value: state.hiddenColor, range: clamped)
-                storage.addAttribute(.backgroundColor, value: state.hiddenColor, range: clamped)
+                if state.background != nil {
+                    storage.addAttribute(.backgroundColor, value: state.hiddenColor, range: clamped)
+                } else {
+                    storage.removeAttribute(.backgroundColor, range: clamped)
+                }
             } else {
                 storage.addAttribute(.foregroundColor, value: state.foreground, range: clamped)
                 if let background = state.background {
@@ -1008,62 +923,99 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         storage.endEditing()
         isMutatingText = false
+        for update in updates {
+            let range = update.range
+            guard range.location < length else { continue }
+            let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
+            textView.layoutManager.invalidateDisplay(forCharacterRange: clamped)
+        }
     }
 
-    // MARK: - Completion panel
+    // MARK: - Completion display
 
-    private func ensureCompletionPanel() -> TerminalCompletionPanel {
-        if let panel = completionPanel {
-            return panel
+    private func clearCompletionDisplay() {
+        guard let range = completionDisplayRange else { return }
+        completionDisplayRange = nil
+        let storage = textView.textStorage
+        if range.location < storage.length {
+            let clamped = NSRange(location: range.location, length: min(range.length, storage.length - range.location))
+            let wasMutating = isMutatingText
+            isMutatingText = true
+            storage.beginEditing()
+            storage.deleteCharacters(in: clamped)
+            storage.endEditing()
+            isMutatingText = wasMutating
         }
-        let panel = TerminalCompletionPanel()
-        panel.isHidden = true
-        view.addSubview(panel)
-        completionPanel = panel
-        return panel
-    }
-
-    private func showCompletionPanel(_ candidates: [String]) {
-        guard !candidates.isEmpty else {
-            hideCompletionPanel()
-            return
+        let inputEnd = inputStart + inputLength()
+        if textView.selectedRange.location > inputEnd {
+            setSelection(NSRange(location: inputEnd, length: 0))
         }
-        let panel = ensureCompletionPanel()
-        let maxWidth = max(120, view.bounds.width - 24)
-        let height = panel.update(
-            candidates: candidates,
-            maxWidth: maxWidth,
-            textColor: outputColor,
-            folderColor: folderColor
-        )
-        panel.isHidden = false
-        let inset = height + completionPanelGap + 4
-        textView.contentInset.bottom = inset
-        textView.verticalScrollIndicatorInsets.bottom = inset
-        view.layoutIfNeeded()
         if stickToBottom && !hasActiveSelection {
-            scrollToBottom(animated: false)
+            scheduleScrollToBottom()
         } else {
             scrollCursorIntoViewIfNeeded()
         }
-        let caretRect = textView.caretRect(for: textView.endOfDocument)
-        var lineBottom = textView.frame.maxY - completionPanelGap - height
-        if !caretRect.isNull && !caretRect.isInfinite && caretRect.height > 0 {
-            let caretInView = textView.convert(caretRect, to: view)
-            lineBottom = caretInView.maxY + completionPanelGap
-        }
-        let topLimit = view.safeAreaInsets.top + 8
-        let bottomLimit = textView.frame.maxY - completionPanelGap - height
-        let y = max(topLimit, min(lineBottom, bottomLimit))
-        panel.frame = CGRect(x: 12, y: y, width: maxWidth, height: height)
     }
 
-    private func hideCompletionPanel() {
-        guard let panel = completionPanel, !panel.isHidden else { return }
-        panel.isHidden = true
-        textView.contentInset.bottom = 0
-        textView.verticalScrollIndicatorInsets.bottom = 0
-        view.layoutIfNeeded()
+    // Show completion matches below the input line as terminal text. The list
+    // lives at the end of the text storage until the next edit, so it looks
+    // like shell completion instead of a floating view.
+    private func showCompletionList(_ candidates: [String]) {
+        guard !candidates.isEmpty else {
+            clearCompletionDisplay()
+            return
+        }
+        guard !tailDetached, tailAttached else { return }
+        clearCompletionDisplay()
+        let font = bodyFont
+        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
+        let gapColumns = 2
+        let glyphWidth = max(1, glyphAdvanceWidth(for: font))
+        let horizontalInsets = textView.textContainerInset.left + textView.textContainerInset.right + textView.textContainer.lineFragmentPadding * 2
+        let availableWidth = max(glyphWidth, textView.bounds.width - horizontalInsets)
+        let widths = candidates.map { ($0 as NSString).size(withAttributes: measureAttributes).width }
+        let widest = widths.max() ?? 0
+        let gapWidth = CGFloat(gapColumns) * glyphWidth
+        let cellWidth = widest + gapWidth
+        let columns = max(1, min(candidates.count, Int(floor((availableWidth + gapWidth) / max(1, cellWidth)))))
+        let rowCount = (candidates.count + columns - 1) / columns
+        let block = NSMutableAttributedString()
+        let separatorAttributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: outputColor,
+        ]
+        block.append(NSAttributedString(string: "\n", attributes: separatorAttributes))
+        for row in 0..<rowCount {
+            for column in 0..<columns {
+                let index = row * columns + column
+                guard index < candidates.count else { break }
+                let item = candidates[index]
+                let color = item.hasSuffix("/") ? folderColor : outputColor
+                block.append(NSAttributedString(string: item, attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                ]))
+                if column < columns - 1 && index < candidates.count - 1 {
+                    let spaces = max(gapColumns, Int(ceil((cellWidth - widths[index]) / glyphWidth)))
+                    block.append(NSAttributedString(
+                        string: String(repeating: " ", count: spaces),
+                        attributes: separatorAttributes
+                    ))
+                }
+            }
+            if row < rowCount - 1 {
+                block.append(NSAttributedString(string: "\n", attributes: separatorAttributes))
+            }
+        }
+        let storage = textView.textStorage
+        let location = storage.length
+        isMutatingText = true
+        storage.beginEditing()
+        storage.append(block)
+        storage.endEditing()
+        completionDisplayRange = NSRange(location: location, length: block.length)
+        isMutatingText = false
+        textView.typingAttributes = inputAttributes
         if stickToBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         } else {
@@ -1082,7 +1034,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func inputLength() -> Int {
-        max(0, textView.textStorage.length - inputStart)
+        max(0, textView.textStorage.length - inputStart - (completionDisplayRange?.length ?? 0))
     }
 
     private func currentInputText() -> String {
@@ -1196,6 +1148,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let oldSelection = textView.selectedRange
         let oldInputStart = inputStart
         let oldCursorOffset = lastCursorOffset
+        completionDisplayRange = nil
         isMutatingText = true
         storage.beginEditing()
         if storage.length > committedLength {
@@ -1242,6 +1195,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func removeTail() {
+        completionDisplayRange = nil
         let storage = textView.textStorage
         if storage.length > committedLength {
             isMutatingText = true
@@ -1295,16 +1249,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func handleModelClear() {
         cancelSelectionSettle()
-        hideCompletionPanel()
+        let hadTail = tailAttached && !tailDetached
+        let input = hadTail ? currentInputText() : ""
+        let cursor = hadTail ? currentCursorOffset() : 0
+        clearCompletionDisplay()
         stopBlinkTimer()
+        blinkRuns.removeAll(keepingCapacity: false)
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
         pendingAnsiReset = false
         ansiRenderer.reset()
-        let hadTail = tailAttached && !tailDetached
-        let input = hadTail ? currentInputText() : ""
-        let cursor = hadTail ? currentCursorOffset() : 0
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
@@ -1332,6 +1287,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func replaceInput(range: NSRange, with text: String, cursor: Int) {
+        clearCompletionDisplay()
         let absLocation = inputStart + range.location
         let length = textView.textStorage.length
         let clampedLocation = max(inputStart, min(absLocation, length))
@@ -1364,7 +1320,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func clearInputLine() {
-        hideCompletionPanel()
+        clearCompletionDisplay()
         resetHistoryPosition()
         setInputText("", cursorOffset: 0)
         if !textView.isFirstResponder {
@@ -1373,6 +1329,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func moveInputCursor(to offset: Int) {
+        clearCompletionDisplay()
         let length = inputLength()
         let target = max(0, min(offset, length))
         lastCursorOffset = target
@@ -1446,7 +1403,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func inputSelectionAbsRange() -> NSRange {
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         let selection = textView.selectedRange
         let selectionEnd = selection.location + selection.length
         if selectionEnd <= start {
@@ -1464,7 +1421,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // even for very large clipboard text.
     private func insertInputReplacing(absRange: NSRange, rawText: String, showLimitMessage: Bool) {
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         let location = max(start, min(absRange.location, end))
         let clampedLength = max(0, min(absRange.length, end - location))
         let relLocation = location - start
@@ -1580,6 +1537,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func moveCursorToInputLine() {
         cancelSelectionSettle()
+        clearCompletionDisplay()
         let length = inputLength()
         let offset = max(0, min(lastCursorOffset, length))
         setSelection(NSRange(location: inputStart + offset, length: 0))
@@ -1874,7 +1832,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyUp() {
-        hideCompletionPanel()
+        clearCompletionDisplay()
         guard !commandHistory.isEmpty else { return }
         if let index = historyIndex {
             if index > 0 {
@@ -1891,7 +1849,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyDown() {
-        hideCompletionPanel()
+        clearCompletionDisplay()
         guard let index = historyIndex else { return }
         if index < commandHistory.count - 1 {
             let newIndex = index + 1
@@ -1909,7 +1867,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func send() {
         clearCtrlPending()
-        hideCompletionPanel()
+        clearCompletionDisplay()
         guard textView.markedTextRange == nil else { return }
         if reverseSearchActive {
             acceptReverseSearchForSend()
@@ -1934,7 +1892,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func interruptPressed() {
         clearCtrlPending()
-        hideCompletionPanel()
+        clearCompletionDisplay()
         if reverseSearchActive {
             cancelReverseSearch()
             ensureFirstResponder()
@@ -1972,8 +1930,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ensureFirstResponder()
             return
         }
-        if let panel = completionPanel, !panel.isHidden {
-            hideCompletionPanel()
+        if completionDisplayRange != nil {
+            clearCompletionDisplay()
             ensureFirstResponder()
             return
         }
@@ -2015,7 +1973,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func pasteTapped() {
         clearCtrlPending()
-        hideCompletionPanel()
+        clearCompletionDisplay()
         if reverseSearchActive { cancelReverseSearch() }
         guard let raw = UIPasteboard.general.string, !raw.isEmpty else {
             ensureFirstResponder()
@@ -2189,16 +2147,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func controlClearScreen() {
         cancelSelectionSettle()
-        hideCompletionPanel()
+        let input = currentInputText()
+        let cursor = currentCursorOffset()
+        clearCompletionDisplay()
         stopBlinkTimer()
+        blinkRuns.removeAll(keepingCapacity: false)
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
         pendingAnsiReset = false
         ansiRenderer.reset()
         hideCopyMenu()
-        let input = currentInputText()
-        let cursor = currentCursorOffset()
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
@@ -2276,21 +2235,20 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let text = currentInputText()
         let context = completionContext(for: text)
         if context.isFirstWord && !isPathCompletion(context.prefix) {
-            let typed = context.prefix.lowercased()
-            let matches = commandNames.filter { $0.hasPrefix(typed) }.sorted()
+            let matches = model.commandCompletions(for: context.prefix)
             guard !matches.isEmpty else {
-                hideCompletionPanel()
+                clearCompletionDisplay()
                 ensureFirstResponder()
                 return
             }
             if matches.count == 1 {
-                hideCompletionPanel()
+                clearCompletionDisplay()
                 replaceToken(in: text, from: context.rawStart, with: matches[0] + " ")
             } else {
                 if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
                     replaceToken(in: text, from: context.rawStart, with: common)
                 }
-                showCompletionPanel(matches)
+                showCompletionList(matches)
             }
             ensureFirstResponder()
             return
@@ -2298,12 +2256,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
         let matches = model.completionCandidates(for: context.prefix)
         guard !matches.isEmpty else {
-            hideCompletionPanel()
+            clearCompletionDisplay()
             ensureFirstResponder()
             return
         }
         if matches.count == 1 {
-            hideCompletionPanel()
+            clearCompletionDisplay()
             let value = matches[0]
             let isFolder = value.hasSuffix("/")
             let token = formatCompletion(value, wasQuoted: context.quote != nil, addSpace: !isFolder)
@@ -2315,7 +2273,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             let token = formatCompletion(common, wasQuoted: context.quote != nil, addSpace: false)
             replaceToken(in: text, from: context.rawStart, with: token)
         }
-        showCompletionPanel(matches)
+        showCompletionList(matches)
         ensureFirstResponder()
     }
 
@@ -2433,7 +2391,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             return true
         }
         if text != "\t" {
-            hideCompletionPanel()
+            clearCompletionDisplay()
         }
         if reverseSearchActive {
             if ctrlPending, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
@@ -2489,7 +2447,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
 
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         if range.location < start {
             let rangeEnd = range.location + range.length
             if rangeEnd <= start {
@@ -2627,6 +2585,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func appendOutputNow(_ text: String, style: TerminalOutputStyle) {
         guard !text.isEmpty else { return }
+        clearCompletionDisplay()
         if style != .normal {
             ansiRenderer.reset()
         }
@@ -2638,6 +2597,21 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let wasAtBottom = stickToBottom
         let insertionPoint = committedLength
         let delta = attributed.length
+        var newBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
+        if hasBlink {
+            attributed.enumerateAttribute(
+                kTerminalBlinkAttribute,
+                in: NSRange(location: 0, length: attributed.length),
+                options: []
+            ) { value, range, _ in
+                if let state = value as? TerminalBlinkState {
+                    newBlinkRuns.append((
+                        range: NSRange(location: insertionPoint + range.location, length: range.length),
+                        state: state
+                    ))
+                }
+            }
+        }
 
         isMutatingText = true
         storage.beginEditing()
@@ -2668,18 +2642,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
-        if hasBlink {
-            let blinkRange = NSRange(location: insertionPoint, length: delta)
+        if !newBlinkRuns.isEmpty {
+            blinkRuns.append(contentsOf: newBlinkRuns)
             if blinkTimer == nil {
                 ensureBlinkTimer()
             } else {
-                var updates: [(NSRange, TerminalBlinkState)] = []
-                storage.enumerateAttribute(kTerminalBlinkAttribute, in: blinkRange, options: []) { value, range, _ in
-                    if let state = value as? TerminalBlinkState {
-                        updates.append((range, state))
-                    }
-                }
-                applyBlinkUpdates(updates, tick: blinkTick)
+                applyBlinkUpdates(newBlinkRuns, tick: blinkTick)
             }
         }
         trimOutputIfNeeded()
@@ -2707,6 +2675,13 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
         committedLength -= removeLength
+        blinkRuns = blinkRuns.compactMap { run in
+            let end = run.range.location + run.range.length
+            if end <= removeLength { return nil }
+            let newLocation = max(0, run.range.location - removeLength)
+            let newEnd = end - removeLength
+            return (range: NSRange(location: newLocation, length: newEnd - newLocation), state: run.state)
+        }
         if tailAttached {
             lastCursorOffset = savedCursor
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))

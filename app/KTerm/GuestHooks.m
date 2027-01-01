@@ -763,6 +763,10 @@ static id<UIWindowSceneDelegate> gGuestSceneDelegate = nil;
 static UIWindowScene *gGuestWindowScene = nil;
 static UISceneConnectionOptions *gStoredConnectionOptions = nil;
 static BOOL gGuestUIActive = NO;
+// Keep closed guest objects alive for the life of the process. Dropping the
+// last reference to a guest app's windows or delegate can run guest teardown
+// code; an exception or crash there would take KTerm down with it.
+static NSMutableArray *gRetiredGuestObjects = nil;
 
 void kterm_guest_store_scene_options(const void *options) {
     gStoredConnectionOptions = options ? (__bridge UISceneConnectionOptions *)options : nil;
@@ -1035,9 +1039,6 @@ void kterm_guest_ui_stop(void) {
         if (gGuestSceneDelegate && [gGuestSceneDelegate respondsToSelector:@selector(sceneWillResignActive:)]) {
             [gGuestSceneDelegate sceneWillResignActive:gGuestWindowScene];
         }
-        if (gGuestDelegate && [gGuestDelegate respondsToSelector:@selector(applicationWillTerminate:)]) {
-            [gGuestDelegate applicationWillTerminate:app];
-        }
     } @catch (NSException *exception) {
     }
 
@@ -1045,9 +1046,9 @@ void kterm_guest_ui_stop(void) {
         app.delegate = gOldApplicationDelegate;
     }
 
-    // Bring the host terminal window back before detaching the guest window,
-    // so the scene always has a key window and the guest is not torn down
-    // while it is still key (which can crash UIKit when closing in the foreground).
+    // Bring the host terminal window back before hiding the guest window, so
+    // the scene always has a key window and the guest is not torn down while
+    // it is still key.
     NSArray<UIWindow *> *oldWindows = gOldWindows;
     UIWindow *oldKeyWindow = gOldKeyWindow;
     gOldWindows = nil;
@@ -1061,15 +1062,27 @@ void kterm_guest_ui_stop(void) {
         [oldWindows.firstObject makeKeyAndVisible];
     }
 
+    // Only hide the guest windows and keep them (and the guest delegate)
+    // retained. Detaching windows from the scene or releasing the guest's
+    // root view controller can run guest deallocation code that exits or
+    // crashes inside KTerm's process.
+    if (!gRetiredGuestObjects) {
+        gRetiredGuestObjects = [NSMutableArray array];
+    }
     if (gGuestWindows.count > 0) {
         @try {
             for (UIWindow *window in gGuestWindows) {
                 window.hidden = YES;
-                window.windowScene = nil;
-                window.rootViewController = nil;
+                [gRetiredGuestObjects addObject:window];
             }
         } @catch (NSException *exception) {
         }
+    }
+    if (gGuestSceneDelegate) {
+        [gRetiredGuestObjects addObject:gGuestSceneDelegate];
+    }
+    if (gGuestDelegate) {
+        [gRetiredGuestObjects addObject:gGuestDelegate];
     }
     gGuestWindows = nil;
     gGuestSceneDelegate = nil;
