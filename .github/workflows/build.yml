@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .build-cache/module-cache
-          key: kterm-swift-${{ runner.os }}-${{ hashFiles('app/KTerm/*.swift', 'app/KTerm/*.c', 'app/KTerm/*.cpp', 'app/KTerm/*.h', 'app/KTerm/Info.plist', 'scripts/build.sh', 'scripts/build_zsign.sh', 'scripts/zsign.patch') }}
+          key: kterm-swift-${{ runner.os }}-${{ hashFiles('app/KTerm/*.swift', 'app/KTerm/*.c', 'app/KTerm/*.m', 'app/KTerm/*.cpp', 'app/KTerm/*.h', 'app/KTerm/Info.plist', 'scripts/build.sh', 'scripts/build_zsign.sh', 'scripts/zsign.patch') }}
           restore-keys: |
             kterm-swift-${{ runner.os }}-
 
@@ -145,6 +145,21 @@ jobs:
           codesign --force --sign - build/patch-patched
           codesign --verify --verbose build/patch-patched
 
+      - name: Build sample guest IPA
+        run: |
+          set -euo pipefail
+          bash sample/build_guest.sh build/SampleGuest.ipa
+          unzip -l build/SampleGuest.ipa | grep "Payload/SampleGuest.app/Info.plist"
+          unzip -l build/SampleGuest.ipa | grep "Payload/SampleGuest.app/SampleGuest"
+          file build/SampleGuest.ipa
+
+      - name: Test IPA archive extraction
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcrun swiftc app/KTerm/MachOProgram.swift app/KTerm/IpaArchive.swift sample/ipa/main.swift -larchive -o build/ipa-test
+          build/ipa-test build/SampleGuest.ipa
+
       - name: Test km package manager
         run: |
           set -euo pipefail
@@ -195,8 +210,8 @@ jobs:
       - name: Verify build outputs
         run: |
           set -euo pipefail
-          bash -n scripts/build.sh scripts/build_zsign.sh scripts/build_tcc.sh sample/build_sample.sh
-          ls -l build/KTerm.ipa build/hello.dylib
+          bash -n scripts/build.sh scripts/build_zsign.sh scripts/build_tcc.sh sample/build_sample.sh sample/build_guest.sh
+          ls -l build/KTerm.ipa build/hello.dylib build/SampleGuest.ipa
           test -f build/KTerm.app/Assets.car
           test -f build/KTerm.app/tcc/include/libtcc.h
           test -f build/KTerm.app/tcc/include/stdio.h
@@ -241,6 +256,7 @@ jobs:
             echo "Download the artifacts from this run page:"
             echo "- \`KTerm-unsigned-ipa\` for SideStore or LiveContainer (it re-signs with your free Apple ID)."
             echo "- \`KTerm-sample-dylib\` for the test program."
+            echo "- \`KTerm-sample-guest-ipa\` (unzip it) for testing the IPA launcher."
             echo ""
             if [[ "${SAMPLE_SIGNING}" == signed* ]]; then
               echo "The sample dylib was signed with \`IOS_CERT_P12\`. Import the same certificate into KTerm (or use the same cert on the phone) to sign and load dylibs on the device."
@@ -261,4 +277,11 @@ jobs:
         with:
           name: KTerm-sample-dylib
           path: build/hello.dylib
+          if-no-files-found: error
+
+      - name: Upload sample guest IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: KTerm-sample-guest-ipa
+          path: build/SampleGuest.ipa
           if-no-files-found: error
