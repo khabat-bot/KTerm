@@ -78,6 +78,7 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/ZSigner.swift" \
   "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \
+  "$ROOT/app/KTerm/CurlDownloader.swift" \
   "$ROOT/app/KTerm/EditorViewController.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \

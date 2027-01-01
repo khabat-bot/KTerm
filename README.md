@@ -38,6 +38,23 @@ No paid developer account is needed. JIT is not needed to run dylibs.
 3. Open the Files app, go to **On My iPhone > KTerm**, and copy `hello.dylib` there.
 4. In KTerm, type `ls` to see the file.
 
+## Download a file with curl
+
+Type `curl <url>` to download a file from the internet into the current folder. The file name is the last part of the URL. `wget` works the same way.
+
+```
+curl https://example.com/hello.c
+curl https://example.com/hello.c -o myhello.c
+curl -O https://example.com/hello.c
+curl --help
+```
+
+- Only `https` URLs are supported. Redirects are followed.
+- `-o <name>` picks the file name. `-O` uses the last part of the URL.
+- KTerm shows one line when the download starts and one line with the byte count when it ends.
+- If the server answers with an error (400 or above), KTerm prints the status and saves no file.
+- Files are saved in the current folder only. A name with `..` or `/` is rejected.
+
 ## Signing rule (important)
 
 A test on iPhone 16 Pro, iOS 27.0.1:
@@ -54,7 +71,7 @@ So on iOS 26/27, a dylib in Documents must be signed with a certificate the devi
 
 KTerm needs the `.p12` file and its password for the Apple ID certificate that SideStore used to sign KTerm.
 
-1. Get the `.p12`:
+1. Get the `.p12` file and password for that certificate.
    - Use the `.p12` file you gave SideStore, if you still have it.
    - Or on a Mac, open Keychain Access > My Certificates, find your Apple Development certificate, export it as a `.p12`, and set a password.
    - SideStore keeps its own copy inside its app data. KTerm cannot read it.
