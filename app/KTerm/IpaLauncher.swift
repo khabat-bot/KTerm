@@ -183,7 +183,7 @@ final class IpaLauncher: NSObject {
 
         let loadPath = prepared.executableURL.path
         let imageCountBefore = _dyld_image_count()
-        guard let handle = dlopen(loadPath, RTLD_LAZY | RTLD_GLOBAL) else {
+        guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_GLOBAL) else {
             let message = dlerrorMessage()
             kterm_guest_hooks_deactivate()
             self.prepared = nil
@@ -317,6 +317,10 @@ final class IpaLauncher: NSObject {
             button.bottomAnchor.constraint(equalTo: controller.view.bottomAnchor),
         ])
         return controller
+    }
+
+    func focusTerminalInput() {
+        focusTerminal()
     }
 
     private func focusTerminal() {

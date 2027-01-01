@@ -95,6 +95,19 @@ check(run("cd sub") == "", "cd sub")
 check(shell.executableURL(forCommand: "./hello") == nil, "dot slash is relative to current folder")
 check(run("cd ..") == "", "cd parent")
 
+// IPA lookup rules: bare name or name.ipa uses Documents/Apps, ./name.ipa uses the current folder.
+try! fm.createDirectory(at: docs.appendingPathComponent("Apps"), withIntermediateDirectories: true)
+check(run("echo ipa > Apps/game.ipa") == "", "create Documents/Apps/game.ipa")
+let appsGame = docs.appendingPathComponent("Apps/game.ipa").standardizedFileURL.path
+check(shell.ipaURL(forCommand: "game.ipa")?.path == appsGame, "bare game.ipa finds Documents/Apps")
+check(shell.ipaURL(forCommand: "game")?.path == appsGame, "bare game finds Documents/Apps")
+check(shell.ipaURL(forCommand: "missing") == nil, "bare missing IPA")
+check(shell.ipaURL(forCommand: "missing.ipa") == nil, "bare missing .ipa")
+check(shell.ipaURL(forCommand: "./game.ipa") == nil, "dot slash IPA uses current folder")
+check(run("echo ipa > local.ipa") == "", "create current folder local.ipa")
+check(shell.ipaURL(forCommand: "./local.ipa")?.path == docs.appendingPathComponent("local.ipa").standardizedFileURL.path, "dot slash finds current folder IPA")
+check(shell.ipaURL(forCommand: "./Apps/game.ipa")?.path == appsGame, "dot slash path finds IPA")
+
 // App commands must not run in a pipe.
 let appInPipe = Shell.pipelineCommands(try! Shell.tokenize("ls | cc foo.c"))
 check(appInPipe == ["ls", "cc"], "pipeline command extraction")

@@ -139,6 +139,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         IpaLauncher.sceneForward(1)
+        if !IpaLauncher.shared.isActive {
+            IpaLauncher.shared.focusTerminalInput()
+        }
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {

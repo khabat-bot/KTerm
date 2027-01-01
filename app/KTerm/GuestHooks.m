@@ -14,6 +14,7 @@
 #import <mach-o/loader.h>
 #import <mach-o/getsect.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <dlfcn.h>
 #import <ptrauth.h>
 #import <stdlib.h>
@@ -153,6 +154,7 @@ static void **gCFBundleMainSlot = NULL;
 static void *gOldCFBundleMain = NULL;
 
 static char *gOldProcessPath = NULL;
+static const char **gProgname = NULL;
 static char *gOldProgname = NULL;
 static char *gOriginalDyldExecutablePath = NULL;
 static BOOL gProcessPathPatched = NO;
@@ -442,11 +444,12 @@ int kterm_guest_hooks_activate(const char *executablePath,
     gGuestContainerPath = [stringFromC(containerPath) copy];
 
     gBundleHookActive = YES;
-    if (gOriginalMainBundleIMP == NULL) {
-        Method mainBundleMethod = class_getClassMethod([NSBundle class], @selector(mainBundle));
-        if (mainBundleMethod) {
-            gOriginalMainBundleIMP = method_setImplementation(mainBundleMethod, (IMP)kterm_guest_mainBundle);
+    Method mainBundleMethod = class_getClassMethod([NSBundle class], @selector(mainBundle));
+    if (mainBundleMethod) {
+        if (gOriginalMainBundleIMP == NULL) {
+            gOriginalMainBundleIMP = method_getImplementation(mainBundleMethod);
         }
+        method_setImplementation(mainBundleMethod, (IMP)kterm_guest_mainBundle);
     }
     patchMainCFBundle();
 
@@ -459,6 +462,7 @@ int kterm_guest_hooks_activate(const char *executablePath,
     }
     const char **progname = _CFGetProgname();
     if (progname) {
+        gProgname = progname;
         const char *oldName = *progname ? *progname : "";
         gOldProgname = strdup(oldName);
         *progname = strdup(gGuestExecutablePath.lastPathComponent.UTF8String ?: "guest");
@@ -514,6 +518,7 @@ void kterm_guest_hooks_deactivate(void) {
     if (gProgname) {
         *gProgname = gOldProgname;
     }
+    gProgname = NULL;
     gOldProgname = NULL;
     if (gProcessPathPatched) {
         const char **processPath = _CFGetProcessPath();
@@ -684,33 +689,45 @@ int kterm_guest_capture_delegate(const void *imageHeader,
 
     gCapturedDelegateName = nil;
     gCapturedPrincipalName = nil;
-    gRealUIMain = (KTermUIMainFunction)dlsym(RTLD_DEFAULT, "UIApplicationMain");
-    BOOL rebound = NO;
-    if (gRealUIMain && guestImageBindsFunction(imageHeader, (void *)gRealUIMain)) {
-        litehook_rebind_symbol((const mach_header_u *)imageHeader,
-                               (void *)gRealUIMain,
-                               (void *)kterm_guest_ui_application_main,
-                               NULL);
-        rebound = YES;
+    static BOOL uiMainHookIsGlobal = NO;
+    if (!gRealUIMain) {
+        gRealUIMain = (KTermUIMainFunction)dlsym(RTLD_DEFAULT, "UIApplicationMain");
+        if (gRealUIMain) {
+            uint32_t before = gRebindCount;
+            litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL,
+                                   (void *)gRealUIMain,
+                                   (void *)kterm_guest_ui_application_main,
+                                   NULL);
+            uiMainHookIsGlobal = gRebindCount > before;
+        }
+    }
+    BOOL uiMainHookReady = uiMainHookIsGlobal;
+    if (gRealUIMain && !uiMainHookReady) {
+        if (guestImageBindsFunction(imageHeader, (void *)gRealUIMain)) {
+            litehook_rebind_symbol((const mach_header_u *)imageHeader,
+                                   (void *)gRealUIMain,
+                                   (void *)kterm_guest_ui_application_main,
+                                   NULL);
+            uiMainHookReady = YES;
+        } else if (guestImageBindsFunction(imageHeader, (void *)kterm_guest_ui_application_main)) {
+            // Re-running a guest whose image was rebound on an earlier launch.
+            uiMainHookReady = YES;
+        }
     }
 
-    @try {
-        if (rebound) {
+    if (uiMainHookReady) {
+        @try {
             gCaptureUIMain = YES;
             char *argv[2] = { strdup(executablePath), NULL };
             guestMain(1, argv);
             gCaptureUIMain = NO;
             free(argv[0]);
-            litehook_rebind_symbol((const mach_header_u *)imageHeader,
-                                   (void *)kterm_guest_ui_application_main,
-                                   (void *)gRealUIMain,
-                                   NULL);
+        } @catch (NSException *exception) {
+            gCaptureUIMain = NO;
+            NSString *reason = exception.reason ?: @"unknown exception";
+            setError(errorMessage, errorMessageLen, [NSString stringWithFormat:@"guest main threw: %@", reason]);
+            return 1;
         }
-    } @catch (NSException *exception) {
-        gCaptureUIMain = NO;
-        NSString *reason = exception.reason ?: @"unknown exception";
-        setError(errorMessage, errorMessageLen, [NSString stringWithFormat:@"guest main threw: %@", reason]);
-        return 1;
     }
 
     NSString *delegate = gCapturedDelegateName;
@@ -756,9 +773,28 @@ static UIWindowScene *activeWindowScene(void) {
     return nil;
 }
 
+static NSArray<UIWindow *> *allApplicationWindows(UIApplication *app) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIWindow *window in app.windows) {
+        if (![windows containsObject:window]) {
+            [windows addObject:window];
+        }
+    }
+    for (UIScene *scene in app.connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (![windows containsObject:window]) {
+                    [windows addObject:window];
+                }
+            }
+        }
+    }
+    return windows;
+}
+
 static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
-    for (UIWindow *window in app.windows) {
+    for (UIWindow *window in allApplicationWindows(app)) {
         if (window.rootViewController != nil) {
             [result addObject:window];
         }
@@ -768,7 +804,7 @@ static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
 
 static NSArray<UIWindow *> *collectNewWindows(UIApplication *app, NSArray<UIWindow *> *oldWindows) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
-    for (UIWindow *window in app.windows) {
+    for (UIWindow *window in allApplicationWindows(app)) {
         if (![oldWindows containsObject:window] && window.rootViewController != nil) {
             [result addObject:window];
         }
