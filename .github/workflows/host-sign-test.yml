@@ -59,7 +59,7 @@ jobs:
             -L"$OPENSSL/lib" -lcrypto -lssl -lpthread -o "$RUNNER_TEMP/zsign-host"
           mkdir -p "$RUNNER_TEMP/signtest"
           cp build/clang-sample.dylib "$RUNNER_TEMP/signtest/clang.dylib"
-          "$TCC_DIR/tcc-ios-target" -B"$TCC_DIR" -nostdinc -shared sample/tcc/phone_hello.c -o "$RUNNER_TEMP/signtest/tcc.dylib"
+          "$TCC_DIR/tcc-ios-target" -B"$TCC_DIR" -I"$TCC_DIR/include" -shared sample/tcc/phone_hello.c -o "$RUNNER_TEMP/signtest/tcc.dylib"
           cd "$RUNNER_TEMP/signtest"
           openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 30 -subj "/CN=Test WWDR CA/O=Test" >/dev/null 2>&1
           openssl req -newkey rsa:2048 -nodes -keyout key.pem -out leaf.csr -subj "/CN=Apple Development: Test User (ABC123)/OU=TESTTEAM/O=Test" >/dev/null 2>&1
