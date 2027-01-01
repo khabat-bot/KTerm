@@ -4,7 +4,8 @@
 //
 // scripts/zsign.patch also stops zsign from writing an entitlements blob in the signature
 // of a library. iOS 26/27 refuses a library whose signature has that blob, even an empty one.
-// zsign uses 4 KB code pages, which iOS accepts for a signed library.
+// Signing uses one SHA256 CodeDirectory (no legacy SHA1 alternate): modern iOS rejects the
+// dual SHA1+SHA256 signature. zsign uses 4 KB code pages, which iOS accepts for a library.
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -116,7 +117,7 @@ extern "C" int kterm_zsign_check(const void *p12, size_t p12_len, const char *pa
     CaptureBegin();
     {
         ZSignAsset asset;
-        if (asset.InitData("", p12Data, profileData, "", password ? password : "", false, false, true)) {
+        if (asset.InitData("", p12Data, profileData, "", password ? password : "", false, true, true)) {
             rc = 0;
         }
     }
@@ -154,7 +155,7 @@ extern "C" int kterm_zsign_sign(const char *path, const char *identifier,
         ZSignAsset asset;
         if (!macho.Init(path)) {
             ZLog::Error(">>> This file is not a Mach-O file that KTerm can sign.\n");
-        } else if (!asset.InitData("", p12Data, profileData, "", password ? password : "", false, false, true)) {
+        } else if (!asset.InitData("", p12Data, profileData, "", password ? password : "", false, true, true)) {
             // InitData already logged the reason.
         } else if (macho.Sign(&asset, true, identifier ? identifier : "", "", "", "")) {
             rc = 0; // Sign unmapped and wrote the file.
