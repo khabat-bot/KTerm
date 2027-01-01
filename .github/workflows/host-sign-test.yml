@@ -1,0 +1,89 @@
+name: Host zsign test
+
+on:
+  push:
+    branches: [first-working-version]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore tcc build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build-cache/tcc/ios
+            .build-cache/tcc/host
+          key: host-tcc-${{ runner.os }}-${{ hashFiles('scripts/build_tcc.sh', 'scripts/tcc.patch', 'app/KTerm/tcc_include/*.h', 'app/KTerm/tcc_include/sys/*.h') }}
+      - name: Build host zsign, sign tcc and clang dylibs, verify
+        run: |
+          set -euo pipefail
+          bash scripts/build_tcc.sh
+          bash sample/build_sample.sh build/clang-sample.dylib
+          TCC_DIR="$PWD/.build-cache/tcc/ios"
+          OPENSSL="$(brew --prefix openssl@3)"
+          rm -rf "$RUNNER_TEMP/zsign-src"
+          git clone -q --no-checkout https://github.com/zhlynn/zsign.git "$RUNNER_TEMP/zsign-src"
+          git -C "$RUNNER_TEMP/zsign-src" fetch -q --depth 1 origin 9299685bab7ef99827e06e5dfda93af747386590
+          git -C "$RUNNER_TEMP/zsign-src" checkout -q 9299685bab7ef99827e06e5dfda93af747386590
+          git -C "$RUNNER_TEMP/zsign-src" apply "$PWD/scripts/zsign.patch"
+          cat > "$RUNNER_TEMP/main.cpp" <<'CPP'
+          #include <cstdio>
+          #include <cstdlib>
+          #include <vector>
+          extern "C" int kterm_zsign_sign(const char *path, const char *identifier,
+                                          const void *p12, size_t p12_len, const char *password,
+                                          const void *profile, size_t profile_len,
+                                          char *err, size_t errlen);
+          static std::vector<unsigned char> readFile(const char *p) {
+              FILE *f = fopen(p, "rb"); if (!f) { perror(p); exit(2); }
+              fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+              std::vector<unsigned char> b((size_t)n);
+              if (n > 0 && fread(b.data(), 1, (size_t)n, f) != (size_t)n) { perror("read"); exit(2); }
+              fclose(f); return b;
+          }
+          int main(int argc, char **argv) {
+              auto p12 = readFile(argv[3]); auto prof = readFile(argv[5]);
+              char err[4096]; err[0] = 0;
+              int rc = kterm_zsign_sign(argv[1], argv[2], p12.data(), p12.size(), argv[4], prof.data(), prof.size(), err, sizeof(err));
+              if (err[0]) fprintf(stderr, "%s\n", err);
+              return rc;
+          }
+          CPP
+          ZS="$RUNNER_TEMP/zsign-src/src"
+          clang++ -std=c++11 -O2 -w -I"$ZS" -I"$ZS/common" -I"$OPENSSL/include" \
+            app/KTerm/signer_shim.cpp "$RUNNER_TEMP/main.cpp" \
+            "$ZS/archo.cpp" "$ZS/macho.cpp" "$ZS/signing.cpp" "$ZS/openssl.cpp" \
+            "$ZS/common/json.cpp" "$ZS/common/sha.cpp" "$ZS/common/fs.cpp" "$ZS/common/log.cpp" "$ZS/common/util.cpp" \
+            -L"$OPENSSL/lib" -lcrypto -lssl -lpthread -o "$RUNNER_TEMP/zsign-host"
+          mkdir -p "$RUNNER_TEMP/signtest"
+          cp build/clang-sample.dylib "$RUNNER_TEMP/signtest/clang.dylib"
+          "$TCC_DIR/tcc-ios-target" -B"$TCC_DIR" -nostdinc -shared sample/tcc/phone_hello.c -o "$RUNNER_TEMP/signtest/tcc.dylib"
+          cd "$RUNNER_TEMP/signtest"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 30 -subj "/CN=Test WWDR CA/O=Test" >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -keyout key.pem -out leaf.csr -subj "/CN=Apple Development: Test User (ABC123)/OU=TESTTEAM/O=Test" >/dev/null 2>&1
+          openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out cert.pem -days 30 >/dev/null 2>&1
+          openssl x509 -in cert.pem -outform DER -out cert.der
+          python3 - <<'PY'
+          import plistlib, datetime
+          cert = open('cert.der', 'rb').read()
+          pl = plistlib.dumps({
+            'Name':'Test Profile','TeamIdentifier':['TESTTEAM'],'ApplicationIdentifierPrefix':['TESTTEAM'],
+            'ExpirationDate':datetime.datetime(2030,1,1),'ProvisionedDevices':['0'*40],
+            'DeveloperCertificates':[cert],
+            'Entitlements':{'application-identifier':'TESTTEAM.com.khabat.kterm','com.apple.developer.team-identifier':'TESTTEAM','get-task-allow':True}
+          }, fmt=plistlib.FMT_XML)
+          open('profile.plist','wb').write(pl)
+          PY
+          openssl cms -sign -in profile.plist -signer cert.pem -inkey key.pem -outform DER -binary -nodetach -out profile.mobileprovision >/dev/null 2>&1
+          openssl pkcs12 -export -inkey key.pem -in cert.pem -certfile ca.pem -out cert.p12 -passout pass:testpass >/dev/null 2>&1
+          "$RUNNER_TEMP/zsign-host" tcc.dylib com.khabat.kterm cert.p12 testpass profile.mobileprovision
+          "$RUNNER_TEMP/zsign-host" clang.dylib com.khabat.kterm cert.p12 testpass profile.mobileprovision
+          for f in tcc.dylib clang.dylib; do
+            echo "=== $f ==="
+            echo "--- codesign verify ---"
+            codesign --verify --strict --verbose=4 "$f" 2>&1 || true
+            echo "--- codesign display ---"
+            codesign -dvvv "$f" 2>&1 || true
+          done
