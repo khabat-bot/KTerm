@@ -5,7 +5,7 @@
 // scripts/zsign.patch also stops zsign from writing an entitlements blob in the signature
 // of a library. iOS 26/27 refuses a library whose signature has that blob, even an empty one.
 // Signing uses one SHA256 CodeDirectory (no legacy SHA1 alternate): modern iOS rejects the
-// dual SHA1+SHA256 signature. zsign uses 4 KB code pages, which iOS accepts for a library.
+// dual SHA1+SHA256 signature. The patched zsign uses the arm64 16 KB code pages.
 
 #include <unistd.h>
 #include <fcntl.h>

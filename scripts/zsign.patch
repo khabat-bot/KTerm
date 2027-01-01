@@ -1,5 +1,5 @@
 diff --git a/src/archo.cpp b/src/archo.cpp
-index 0ce2da0..3dfe73f 100644
+index 0ce2da0..e668ab4 100644
 --- a/src/archo.cpp
 +++ b/src/archo.cpp
 @@ -337,9 +337,12 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
@@ -17,6 +17,15 @@ index 0ce2da0..3dfe73f 100644
  	ZSign::SlotBuildDerEntitlements(IsExecute() ? pSignAsset->m_strEntitleData : "", strDerEntitlementsSlot);
  
  	string strRequirementsSlotSHA1;
+@@ -625,7 +628,7 @@ uint32_t ZArchO::ReallocCodeSignSpace(const string& strNewFile)
+ 	case LC_SEGMENT_64:
+ 	{
+ 		segment_command_64* seglc = (segment_command_64*)m_pLinkEditSegment;
+-		seglc->vmsize = ZUtil::ByteAlign(BO((uint32_t)seglc->vmsize) + (uNewLength - m_uLength), 4096);
++		seglc->vmsize = ZUtil::ByteAlign(BO((uint32_t)seglc->vmsize) + (uNewLength - m_uLength), 16384);
+ 		seglc->vmsize = BO((uint32_t)seglc->vmsize);
+ 		seglc->filesize = uNewLength - BO((uint32_t)seglc->fileoff);
+ 		seglc->filesize = BO((uint32_t)seglc->filesize);
 diff --git a/src/common/log.cpp b/src/common/log.cpp
 index 0c591ef..9102449 100644
 --- a/src/common/log.cpp
@@ -184,3 +193,16 @@ index e7cb867..6f4562f 100644
  	bool GenerateCMS(const string& strCDHashData, 
  						const string& strCDHashesPlist, 
  						const string& strCodeDirectorySlotSHA1, 
+diff --git a/src/signing.cpp b/src/signing.cpp
+index d677dfe..a9dc7ca 100644
+--- a/src/signing.cpp
++++ b/src/signing.cpp
+@@ -485,7 +485,7 @@ bool ZSign::SlotBuildCodeDirectory(bool bAlternate,
+ 	cdHeader.hashSize = bAlternate ? 32 : 20;
+ 	cdHeader.hashType = bAlternate ? 2 : 1;
+ 	cdHeader.spare1 = 0;
+-	cdHeader.pageSize = 12;
++	cdHeader.pageSize = 14;
+ 	cdHeader.spare2 = 0;
+ 	cdHeader.scatterOffset = 0;
+ 	cdHeader.teamOffset = 0;
