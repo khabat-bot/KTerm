@@ -8,7 +8,8 @@ Prebuilt programs are loaded the way LiveContainer loads apps: the app changes t
 
 - Full-screen terminal surface with an inline prompt and input line, colored prompt, high-contrast 17 pt monospace text, red errors, a dark keyboard, and an extra-keys row (Ctrl, Esc, arrows, Tab, Paste) above the keyboard.
 - Sticky Ctrl supports Ctrl-C, Ctrl-D, Ctrl-L, Ctrl-A/E/B/F, Ctrl-W/U/K, and Ctrl-P/N from the button row or a hardware keyboard.
-- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`.
+- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`, `km`.
+- Package manager `km`: `km update`, `km search <word>`, `km info <name>`, `km add <name>` (alias `install`), `km del <name>`, `km list`, and `km repo add <url>` / `km repo list`. The initial repository is `https://apt.owngoal.dev/`.
 - A bare name runs `Documents/bin/<name>` when that file exists. `./name` runs a file in the current folder. Arguments after the name go to the program, for example `fastfetch --logo none`. If nothing matches, KTerm prints `not found`.
 - Prebuilt arm64 iOS programs (Mach-O `MH_EXECUTE`) are patched to `MH_DYLIB`, loaded with `dlopen`, and entered at their `LC_MAIN` entry with `argc` and `argv`. They do not need `kterm_main`.
 - `cc hello.c [-o name]` writes a program named `hello` into the current folder with the built-in tcc compiler and does not run it. `./hello` runs it. Plain `int main(int argc, char **argv)` works.
@@ -48,6 +49,25 @@ No paid developer account is needed. JIT is not needed to run dylibs.
 The same signing rule below applies to prebuilt programs: import your certificate with `cert import`, and KTerm signs the patched copy before loading it.
 
 To try the fastfetch test target, unpack `https://github.com/owngoal-dev/fastfetch/releases/download/v2.73.1-1/wiki.qaq.fastfetch_2.73.1-1_iphoneos-arm64.deb` on a computer and copy `var/jb/usr/bin/fastfetch` to `Documents/bin/fastfetch`. The `/var/jb` paths in the binary are only for its dpkg status file.
+
+## Install packages with km
+
+`km` downloads package indexes and Debian `.deb` files from https repositories, verifies each `.deb` against the index's `SHA256`, unpacks the arm64 executable, checks it with the executable loader, and installs it into `Documents/bin`. The bare command name then runs it.
+
+```text
+km update
+km search fastfetch
+km info fastfetch
+km add fastfetch
+fastfetch --logo none
+km list
+km del fastfetch
+```
+
+- `km repo add <url>` adds an https repository; the initial repository is `https://apt.owngoal.dev/`, which serves a `Packages` index at `<url>Packages`.
+- `km add` resolves dependencies first. Dependencies present in a repository are pulled too; a missing dependency stops the install and names the missing package.
+- `km add` records installed files in `Documents/.km` and keeps the package index there. `km del` removes the installed files and record.
+- Packages that need jailbreak bootstrap libraries may depend on packages not in the repository; `km` tells you which one is missing.
 
 ## Put a dylib in Documents
 
@@ -164,7 +184,7 @@ The workflow in `.github/workflows/build.yml` runs on `macos-latest`. It:
 
 - builds OpenSSL and patched zsign for arm64 iOS, and caches them with `actions/cache`;
 - builds `KTerm.app` for arm64 iOS with the iPhoneOS SDK, signs the app bundle ad-hoc (no Apple ID), and packages it as `build/KTerm.ipa`;
-- tests the built-in shell, `cc` producing arm64 iOS executables with a plain `main`, and the executable-to-dylib Mach-O patcher;
+- tests the built-in shell, `cc` producing arm64 iOS executables with a plain `main`, the executable-to-dylib Mach-O patcher, and the `km` package manager including fastfetch extraction;
 - builds `sample/hello.c` into `build/hello.dylib`;
 - caches the Swift module cache with `actions/cache`;
 - uploads two artifacts: `KTerm-unsigned-ipa` and `KTerm-sample-dylib`;
@@ -179,7 +199,7 @@ The run summary shows which mode was used.
 
 ## Files
 
-- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, certificate import and signing, zsign shim, and a small C crash guard
+- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, package manager (`Km.swift`, `KmDeb.swift`, `km_zstd.c`, `zstddeclib.c`), certificate import and signing, zsign shim, and a small C crash guard
 - `sample/hello.c`, `sample/build_sample.sh` - sample program and its build script
 - `scripts/build.sh` - builds the app and the unsigned IPA
 - `scripts/build_zsign.sh` - builds OpenSSL and patched zsign for arm64 iOS
@@ -190,6 +210,7 @@ The run summary shows which mode was used.
 
 - [MacBridge](https://github.com/liaojinxuan666-eng/MacBridge) for the idea of loading compiled arm64 code on sideloaded iOS.
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer) for the MH_EXECUTE-to-dylib and shrunk `__PAGEZERO` technique.
+- [zstd](https://github.com/facebook/zstd) (BSD/GPLv2) provides the bundled single-file decompressor for zstd-compressed `.deb` payloads.
 - [zsign](https://github.com/zhlynn/zsign) (MIT) signs dylibs on the phone.
 - [OpenSSL](https://github.com/openssl/openssl) 3.5 (Apache-2.0) provides libcrypto for zsign.
 - The on-device signing flow and the zsign patch come from the [dlopentest research](https://github.com/paulstraw/slashplayed/tree/main/research/dlopentest).

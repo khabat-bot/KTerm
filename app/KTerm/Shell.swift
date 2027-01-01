@@ -41,7 +41,7 @@ final class Shell {
     ]
 
     private static let appCommands: Set<String> = [
-        "help", "clear", "run", "cc", "cert", "ping", "nslookup", "host", "probe"
+        "help", "clear", "run", "cc", "cert", "ping", "nslookup", "host", "probe", "km"
     ]
 
     let documentsURL: URL

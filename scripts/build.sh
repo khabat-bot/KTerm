@@ -63,6 +63,20 @@ echo "==> Compiling tcc shim"
   -c "$ROOT/app/KTerm/tcc_shim.c" \
   -o "$OBJ/tcc_shim.o"
 
+echo "==> Compiling bundled zstd decoder"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -c "$ROOT/app/KTerm/zstddeclib.c" \
+  -o "$OBJ/zstddeclib.o"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -c "$ROOT/app/KTerm/km_zstd.c" \
+  -o "$OBJ/km_zstd.o"
+
 echo "==> Compiling Swift app"
 "$SWIFTC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -77,21 +91,29 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/Runner.swift" \
   "$ROOT/app/KTerm/MachOProgram.swift" \
   "$ROOT/app/KTerm/AnsiText.swift" \
+  "$ROOT/app/KTerm/KmDeb.swift" \
+  "$ROOT/app/KTerm/Km.swift" \
   "$ROOT/app/KTerm/ZSigner.swift" \
   "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \
   "$ROOT/app/KTerm/CurlDownloader.swift" \
   "$ROOT/app/KTerm/EditorViewController.swift" \
+  "$ROOT/app/KTerm/SettingsViewController.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \
   "$OBJ/signer_shim.o" \
   "$OBJ/tcc_shim.o" \
+  "$OBJ/zstddeclib.o" \
+  "$OBJ/km_zstd.o" \
   "$ZSIGN_OUT/libzsign.a" \
   "$ZSIGN_OUT/openssl/lib/libcrypto.a" \
   "$TCC_OUT/libtcc.a" \
+  -larchive \
   -lc++ \
   -framework UIKit \
-  -framework Security
+  -framework CoreText \
+  -framework Security \
+  -framework CryptoKit
 
 echo "==> Copying tcc runtime files into the app bundle"
 TCC_APP="$APP/tcc"

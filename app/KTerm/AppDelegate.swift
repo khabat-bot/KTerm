@@ -68,6 +68,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
       run <name>    load <current folder>/<name>.dylib and call kterm_main
       cc <file.c> [-o name]
                     compile a C file to a program in the current folder (does not run it)
+      km update     download package indexes
+      km search <word>
+                    search packages
+      km info <name>
+                    show package details
+      km add <name> download and install a package into Documents/bin (alias: install)
+      km del <name> remove an installed package
+      km list       list installed packages
+      km repo add <url>
+      km repo list  manage package repositories
       cert          show the signing certificate status
       cert import <file.p12> [password]
                     import your Apple ID certificate into KTerm

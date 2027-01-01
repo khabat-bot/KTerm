@@ -32,8 +32,13 @@ private func kterm_clear_pending_interrupt()
 @_silgen_name("kterm_open_output_pty")
 private func kterm_open_output_pty(
     _ masterOut: UnsafeMutablePointer<Int32>?,
-    _ slaveOut: UnsafeMutablePointer<Int32>?
+    _ slaveOut: UnsafeMutablePointer<Int32>?,
+    _ rows: Int32,
+    _ columns: Int32
 ) -> Int32
+
+@_silgen_name("kterm_set_pty_size")
+private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
@@ -116,12 +121,19 @@ private func splitIncompleteUTF8(_ bytes: [UInt8]) -> (text: String, rest: [UInt
 private final class Session {
     private let lock = NSLock()
     private var stdinFd: Int32
-    private let stdoutFd: Int32
+    private var stdoutFd: Int32
     let drained = DispatchSemaphore(value: 0)
 
     init(stdinWrite: Int32, stdoutRead: Int32) {
         self.stdinFd = stdinWrite
         self.stdoutFd = stdoutRead
+    }
+
+    func updateWindowSize(rows: Int, columns: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard stdoutFd >= 0 else { return }
+        _ = kterm_set_pty_size(stdoutFd, Int32(max(1, rows)), Int32(max(1, columns)))
     }
 
     func writeStdin(_ text: String) {
@@ -172,7 +184,12 @@ private final class Session {
                     }
                 }
             }
-            close(stdoutFd)
+            lock.lock()
+            if stdoutFd >= 0 {
+                close(stdoutFd)
+                stdoutFd = -1
+            }
+            lock.unlock()
             drained.signal()
         }
     }
@@ -380,11 +397,15 @@ final class ConsoleModel {
         return shell
     }()
     private var session: Session?
+    private let terminalSizeLock = NSLock()
+    private var terminalColumns = 0
+    private var terminalRows = 0
     private var pingStop: StopFlag?
     private var ccStop: StopFlag?
     private var runStarting = false
     private var lookupGeneration = 0
     private var lookupActive = false
+    private var kmBusy = false
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -399,11 +420,28 @@ final class ConsoleModel {
     }
 
     var isBusy: Bool {
-        isRunning || pingStop != nil || ccStop != nil
+        isRunning || pingStop != nil || ccStop != nil || kmBusy
     }
 
     var isProgramRunning: Bool {
         isRunning && pingStop == nil && session != nil
+    }
+
+    func setTerminalSize(columns: Int, rows: Int) {
+        let clampedColumns = max(1, columns)
+        let clampedRows = max(1, rows)
+        terminalSizeLock.lock()
+        terminalColumns = clampedColumns
+        terminalRows = clampedRows
+        let activeSession = session
+        terminalSizeLock.unlock()
+        activeSession?.updateWindowSize(rows: clampedRows, columns: clampedColumns)
+    }
+
+    private func currentTerminalSize() -> (columns: Int, rows: Int) {
+        terminalSizeLock.lock()
+        defer { terminalSizeLock.unlock() }
+        return (max(1, terminalColumns), max(1, terminalRows))
     }
 
     func start() {
@@ -423,6 +461,10 @@ final class ConsoleModel {
         }
         if ccStop != nil {
             emitLine("[cc is compiling. Wait, or press Ctrl-C to stop.]")
+            return
+        }
+        if kmBusy {
+            emitLine("[km is running. Wait for it to finish.]")
             return
         }
         if pingStop != nil {
@@ -475,6 +517,8 @@ final class ConsoleModel {
             runCommand(tokens: rest)
         case "probe":
             probeCommand(tokens: rest)
+        case "km":
+            kmCommand(tokens: rest)
         case "edit", "nano":
             editCommand(tokens: rest)
         case "curl", "wget":
@@ -682,6 +726,8 @@ final class ConsoleModel {
           host <host>   same as nslookup
           ./name [args] run a program file in the current folder
           <name> [args] run a program from Documents/bin when a file with that name exists
+          km <command>  package manager: update, search, info, add, del, list, repo
+                        km add installs into Documents/bin so the bare name runs
           run <name>    load <current folder>/<name>.dylib and call \(entrySymbolName)
           probe         copy the bundled clang-built probe dylib here and run it with the same signer
           cc <file.c> [-o name]
@@ -702,7 +748,7 @@ final class ConsoleModel {
           echo hello > out.txt
           echo more >> out.txt
         They do not work inside a compiled program's output. cc, run, cert, ping,
-        nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
+        km, nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
 
         While ping runs, type stop or press Ctrl-C to stop it.
         ping uses a TCP connection check, not ICMP, because a normal iOS app
@@ -722,6 +768,31 @@ final class ConsoleModel {
 
         \(describeFlags(flags))
         """
+    }
+
+    private func kmCommand(tokens: [Shell.Token]) {
+        var words: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                words.append(word)
+            case .redirect(_):
+                emitLine("km: redirect (>) is not supported here.")
+                return
+            }
+        }
+        kmBusy = true
+        onPromptChange?()
+        let docs = shell.documentsURL
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Km.execute(arguments: words, documentsURL: docs, emit: { [weak self] line, isError in
+                self?.emit(line + "\n", style: isError ? .error : .normal)
+            })
+            DispatchQueue.main.async {
+                self?.kmBusy = false
+                self?.onPromptChange?()
+            }
+        }
     }
 
     private func runCommand(tokens: [Shell.Token]) {
@@ -1473,7 +1544,8 @@ final class ConsoleModel {
 
         var outputRead: Int32 = -1
         var outputWrite: Int32 = -1
-        if kterm_open_output_pty(&outputRead, &outputWrite) != 0 {
+        let terminalSize = self.currentTerminalSize()
+        if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
             if let fallback = makePipe() {
                 outputRead = fallback.read
                 outputWrite = fallback.write
@@ -1529,6 +1601,8 @@ final class ConsoleModel {
 
         DispatchQueue.main.sync {
             self.session = current
+            let latestSize = self.currentTerminalSize()
+            current.updateWindowSize(rows: latestSize.rows, columns: latestSize.columns)
             if loadedAsExecutable {
                 self.appendLine("Loaded \(fileName). Calling its LC_MAIN entry point.")
             } else {

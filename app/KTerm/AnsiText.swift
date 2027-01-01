@@ -13,6 +13,10 @@ final class AnsiTextRenderer {
 
     func reset() {
         pending = ""
+        resetStyle()
+    }
+
+    private func resetStyle() {
         foreground = nil
         background = nil
         bold = false
@@ -25,11 +29,10 @@ final class AnsiTextRenderer {
         pending = ""
         let result = NSMutableAttributedString()
         var run = ""
-        var attributes = currentAttributes(baseFont: baseFont, baseColor: baseColor)
 
         func flush() {
             guard !run.isEmpty else { return }
-            result.append(NSAttributedString(string: run, attributes: attributes))
+            result.append(NSAttributedString(string: run, attributes: currentAttributes(baseFont: baseFont, baseColor: baseColor)))
             run = ""
         }
 
@@ -58,12 +61,9 @@ final class AnsiTextRenderer {
                     }
                     flush()
                     if combined[cursor] == "m" {
-                        var params = ""
-                        if cursor > combined.index(after: nextIndex) {
-                            params = String(combined[combined.index(after: nextIndex)..<cursor])
-                        }
+                        let paramStart = combined.index(after: nextIndex)
+                        let params = cursor > paramStart ? String(combined[paramStart..<cursor]) : ""
                         applySGR(params)
-                        attributes = currentAttributes(baseFont: baseFont, baseColor: baseColor)
                     }
                     index = combined.index(after: cursor)
                     continue
@@ -94,11 +94,41 @@ final class AnsiTextRenderer {
                     flush()
                     index = cursor
                     continue
+                } else if next == "(" || next == ")" || next == "*" || next == "+" || next == "#" || next == "%" || next == "-" || next == "." || next == "/" {
+                    let after = combined.index(after: nextIndex)
+                    guard after < combined.endIndex else {
+                        pending = String(combined[index...])
+                        break
+                    }
+                    flush()
+                    index = combined.index(after: after)
+                    continue
                 } else {
                     flush()
                     index = combined.index(after: nextIndex)
                     continue
                 }
+            } else if ch == "\u{9B}" {
+                var cursor = combined.index(after: index)
+                while cursor < combined.endIndex {
+                    let scalar = combined[cursor].unicodeScalars.first?.value ?? 0
+                    if scalar >= 0x40 && scalar <= 0x7E {
+                        break
+                    }
+                    cursor = combined.index(after: cursor)
+                }
+                guard cursor < combined.endIndex else {
+                    pending = String(combined[index...])
+                    break
+                }
+                flush()
+                if combined[cursor] == "m" {
+                    let paramStart = combined.index(after: index)
+                    let params = cursor > paramStart ? String(combined[paramStart..<cursor]) : ""
+                    applySGR(params)
+                }
+                index = combined.index(after: cursor)
+                continue
             } else if ch == "\r" {
                 index = combined.index(after: index)
                 continue
@@ -133,18 +163,23 @@ final class AnsiTextRenderer {
     }
 
     private func applySGR(_ paramString: String) {
-        let parts = paramString.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
-        let values = parts.isEmpty ? [0] : parts
+        if paramString.isEmpty {
+            resetStyle()
+            return
+        }
+        let groups = paramString.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
         var index = 0
-        while index < values.count {
-            let value = values[index]
+        while index < groups.count {
+            let group = groups[index]
+            if group.contains(":") {
+                applyColonGroup(group)
+                index += 1
+                continue
+            }
+            let value = group.isEmpty ? 0 : (Int(group) ?? 0)
             switch value {
             case 0:
-                foreground = nil
-                background = nil
-                bold = false
-                underline = false
-                inverse = false
+                resetStyle()
             case 1:
                 bold = true
             case 2:
@@ -173,21 +208,71 @@ final class AnsiTextRenderer {
                 background = AnsiTextRenderer.ansiColor(value - 100, bright: true)
             case 38, 48:
                 let isForeground = value == 38
-                if index + 1 < values.count {
-                    if values[index + 1] == 5, index + 2 < values.count {
-                        let color = AnsiTextRenderer.color256(values[index + 2])
+                if index + 1 < groups.count {
+                    let mode = groupValue(groups[index + 1])
+                    if mode == 5, index + 2 < groups.count {
+                        let color = AnsiTextRenderer.color256(groupValue(groups[index + 2]))
                         if isForeground { foreground = color } else { background = color }
                         index += 2
-                    } else if values[index + 1] == 2, index + 4 < values.count {
-                        let color = AnsiTextRenderer.rgb(values[index + 2], values[index + 3], values[index + 4])
-                        if isForeground { foreground = color } else { background = color }
-                        index += 4
+                    } else if mode == 2 {
+                        if index + 5 < groups.count && groups[index + 2].isEmpty {
+                            let r = groupValue(groups[index + 3])
+                            let g = groupValue(groups[index + 4])
+                            let b = groupValue(groups[index + 5])
+                            let color = AnsiTextRenderer.rgb(r, g, b)
+                            if isForeground { foreground = color } else { background = color }
+                            index += 5
+                        } else if index + 4 < groups.count {
+                            let r = groupValue(groups[index + 2])
+                            let g = groupValue(groups[index + 3])
+                            let b = groupValue(groups[index + 4])
+                            let color = AnsiTextRenderer.rgb(r, g, b)
+                            if isForeground { foreground = color } else { background = color }
+                            index += 4
+                        }
                     }
                 }
             default:
                 break
             }
             index += 1
+        }
+    }
+
+    private func groupValue(_ group: String) -> Int {
+        if group.isEmpty { return 0 }
+        if let colon = group.firstIndex(of: ":") {
+            return Int(group[..<colon]) ?? 0
+        }
+        return Int(group) ?? 0
+    }
+
+    private func applyColonGroup(_ group: String) {
+        let parts = group.split(separator: ":", omittingEmptySubsequences: false).map { part -> Int in
+            part.isEmpty ? 0 : (Int(part) ?? 0)
+        }
+        guard let code = parts.first else { return }
+        switch code {
+        case 4:
+            if parts.count >= 2 {
+                underline = parts[1] != 0
+            }
+        case 38, 48:
+            guard parts.count >= 2 else { return }
+            let isForeground = code == 38
+            let mode = parts[1]
+            if mode == 5, parts.count >= 3 {
+                let color = AnsiTextRenderer.color256(parts[parts.count - 1])
+                if isForeground { foreground = color } else { background = color }
+            } else if mode == 2, parts.count >= 5 {
+                let r = parts[parts.count - 3]
+                let g = parts[parts.count - 2]
+                let b = parts[parts.count - 1]
+                let color = AnsiTextRenderer.rgb(r, g, b)
+                if isForeground { foreground = color } else { background = color }
+            }
+        default:
+            applySGR(String(code))
         }
     }
 
