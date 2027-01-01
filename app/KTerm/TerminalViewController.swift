@@ -225,12 +225,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.writingToolsBehavior = .none
             textView.mathExpressionCompletionType = .no
         }
-        if #available(iOS 27.0, *) {
-            // grammarCheckingType is new in iOS 27; set it by name so older SDKs build.
-            if textView.responds(to: Selector(("grammarCheckingType"))) {
-                textView.setValue(NSNumber(value: 1), forKey: "grammarCheckingType")
-            }
-        }
         textView.inputAssistantItem.leadingBarButtonGroups = []
         textView.inputAssistantItem.trailingBarButtonGroups = []
         textView.keyboardType = .asciiCapable
