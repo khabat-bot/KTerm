@@ -3,8 +3,8 @@ import UIKit
 enum TerminalSettings {
     static let fontSizeKey = "KTerm.terminalFontSize"
     static let defaultFontSize: CGFloat = 17
-    static let minFontSize: CGFloat = 10
-    static let maxFontSize: CGFloat = 28
+    static let minFontSize: CGFloat = 1
+    static let maxFontSize: CGFloat = 35
 
     static var fontSize: CGFloat {
         get {
@@ -32,7 +32,7 @@ enum TerminalSettings {
     }
 }
 
-final class SettingsViewController: UIViewController {
+final class SettingsViewController: UIViewController, UIPickerViewDataSource, UIPickerViewDelegate {
     var onFontSizeChange: ((CGFloat) -> Void)?
     var onClose: (() -> Void)?
 
@@ -43,9 +43,13 @@ final class SettingsViewController: UIViewController {
     private let secondaryColor = UIColor(red: 0.62, green: 0.66, blue: 0.64, alpha: 1)
 
     private let valueLabel = UILabel()
-    private let slider = UISlider()
+    private let picker = UIPickerView()
     private let previewLabel = UILabel()
     private var fontSize: CGFloat = TerminalSettings.fontSize
+
+    private var sizeRows: Int {
+        Int(TerminalSettings.maxFontSize - TerminalSettings.minFontSize) + 1
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -77,38 +81,20 @@ final class SettingsViewController: UIViewController {
         valueLabel.setContentHuggingPriority(.required, for: .horizontal)
         valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        slider.minimumValue = Float(TerminalSettings.minFontSize)
-        slider.maximumValue = Float(TerminalSettings.maxFontSize)
-        slider.isContinuous = true
-        slider.minimumTrackTintColor = accent
-        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.20)
-        slider.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
-        slider.accessibilityLabel = "Terminal font size"
+        picker.dataSource = self
+        picker.delegate = self
+        picker.accessibilityLabel = "Terminal font size"
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        picker.heightAnchor.constraint(equalToConstant: 180).isActive = true
 
-        let minLabel = UILabel()
-        minLabel.text = "\(Int(TerminalSettings.minFontSize)) pt"
-        minLabel.font = UIFont.systemFont(ofSize: 13)
-        minLabel.textColor = secondaryColor
-        let maxLabel = UILabel()
-        maxLabel.text = "\(Int(TerminalSettings.maxFontSize)) pt"
-        maxLabel.font = UIFont.systemFont(ofSize: 13)
-        maxLabel.textColor = secondaryColor
-        maxLabel.textAlignment = .right
-
-        let rangeRow = UIStackView(arrangedSubviews: [minLabel, maxLabel])
-        rangeRow.axis = .horizontal
-        rangeRow.distribution = .equalSpacing
-
-        previewLabel.text = "user@kterm:Documents$ hello"
+        previewLabel.text = "user@kterm$ hello"
         previewLabel.textColor = outputColor
-        previewLabel.numberOfLines = 1
-        previewLabel.adjustsFontSizeToFitWidth = true
-        previewLabel.minimumScaleFactor = 0.5
+        previewLabel.numberOfLines = 0
+        previewLabel.lineBreakMode = .byCharWrapping
 
-        let stack = UIStackView(arrangedSubviews: [titleRow, slider, rangeRow, previewLabel])
+        let stack = UIStackView(arrangedSubviews: [titleRow, picker, previewLabel])
         stack.axis = .vertical
         stack.spacing = 12
-        stack.setCustomSpacing(18, after: rangeRow)
 
         let card = UIView()
         card.translatesAutoresizingMaskIntoConstraints = false
@@ -120,7 +106,7 @@ final class SettingsViewController: UIViewController {
 
         let noteLabel = UILabel()
         noteLabel.translatesAutoresizingMaskIntoConstraints = false
-        noteLabel.text = "Applied to the terminal text, prompt, and layout. The size is saved and restored when KTerm opens again."
+        noteLabel.text = "Choose a size from 1 pt to 35 pt. Applied to the terminal text, prompt, and layout. The size is saved and restored when KTerm opens again."
         noteLabel.font = UIFont.systemFont(ofSize: 13)
         noteLabel.textColor = secondaryColor
         noteLabel.numberOfLines = 0
@@ -140,26 +126,47 @@ final class SettingsViewController: UIViewController {
             noteLabel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -24),
         ])
 
+        let selectedRow = max(0, min(sizeRows - 1, Int(fontSize) - Int(TerminalSettings.minFontSize)))
+        picker.selectRow(selectedRow, inComponent: 0, animated: false)
         updateLabels()
     }
 
-    @objc private func sliderChanged(_ sender: UISlider) {
-        let rounded = TerminalSettings.clamp(CGFloat(sender.value.rounded()))
-        if abs(sender.value - Float(rounded)) > 0.001 {
-            sender.setValue(Float(rounded), animated: false)
-        }
-        guard abs(rounded - fontSize) > 0.01 else { return }
-        fontSize = rounded
-        TerminalSettings.fontSize = rounded
+    func numberOfComponents(in pickerView: UIPickerView) -> Int {
+        1
+    }
+
+    func pickerView(_ pickerView: UIPickerView, numberOfRowsInComponent component: Int) -> Int {
+        sizeRows
+    }
+
+    func pickerView(
+        _ pickerView: UIPickerView,
+        attributedTitleForRow row: Int,
+        forComponent component: Int
+    ) -> NSAttributedString? {
+        let size = TerminalSettings.minFontSize + CGFloat(row)
+        return NSAttributedString(
+            string: "\(Int(size)) pt",
+            attributes: [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 18, weight: .medium),
+                .foregroundColor: UIColor.white,
+            ]
+        )
+    }
+
+    func pickerView(_ pickerView: UIPickerView, didSelectRow row: Int, inComponent component: Int) {
+        let size = TerminalSettings.clamp(TerminalSettings.minFontSize + CGFloat(row))
+        guard abs(size - fontSize) > 0.01 else { return }
+        fontSize = size
+        TerminalSettings.fontSize = size
         updateLabels()
-        onFontSizeChange?(rounded)
+        onFontSizeChange?(size)
     }
 
     private func updateLabels() {
         let size = fontSize
         valueLabel.text = "\(Int(size)) pt"
-        slider.value = Float(size)
-        slider.accessibilityValue = "\(Int(size)) points"
+        picker.accessibilityValue = "\(Int(size)) points"
         previewLabel.font = TerminalSettings.bodyFont(size: size)
     }
 

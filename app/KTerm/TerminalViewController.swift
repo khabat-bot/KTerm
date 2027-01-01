@@ -38,7 +38,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
-    private let settingsButton = UIButton(type: .system)
 
     private var fontSize: CGFloat = TerminalSettings.fontSize
     private var bodyFont: UIFont { TerminalSettings.bodyFont(size: fontSize) }
@@ -176,24 +175,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
 
-        settingsButton.translatesAutoresizingMaskIntoConstraints = false
-        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        if let gear = UIImage(systemName: "gearshape.fill", withConfiguration: symbolConfig) {
-            settingsButton.setImage(gear, for: .normal)
-        } else {
-            settingsButton.setTitle("Aa", for: .normal)
-            settingsButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
-        }
-        settingsButton.tintColor = .white
-        settingsButton.setTitleColor(.white, for: .normal)
-        settingsButton.backgroundColor = barBackground.withAlphaComponent(0.88)
-        settingsButton.layer.cornerRadius = 18
-        settingsButton.layer.borderWidth = 0.5
-        settingsButton.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
-        settingsButton.accessibilityLabel = "Settings"
-        settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
-        view.addSubview(settingsButton)
-
         let tap = UITapGestureRecognizer(target: self, action: #selector(terminalTapped(_:)))
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
@@ -242,6 +223,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ("→", #selector(rightTapped), "Cursor right"),
             ("Tab", #selector(tabTapped), "Tab complete"),
             ("Paste", #selector(pasteTapped), "Paste clipboard"),
+            ("Settings", #selector(settingsTapped), "Settings"),
         ]
         for (title, action, label) in keys {
             let button: TerminalKeyButton
@@ -250,7 +232,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             } else {
                 button = TerminalKeyButton(type: .custom)
             }
-            configureKeyButton(button, title: title, action: action, label: label)
+            let isSettings = title == "Settings"
+            configureKeyButton(button, title: isSettings ? "" : title, action: action, label: label)
+            if isSettings {
+                let symbolConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                if let gear = UIImage(systemName: "gearshape.fill", withConfiguration: symbolConfig) {
+                    button.setImage(gear, for: .normal)
+                    button.tintColor = .white
+                } else {
+                    button.setTitle("Aa", for: .normal)
+                }
+            }
             stack.addArrangedSubview(button)
         }
 
@@ -274,10 +266,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-            settingsButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            settingsButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -8),
-            settingsButton.widthAnchor.constraint(equalToConstant: 36),
-            settingsButton.heightAnchor.constraint(equalToConstant: 36),
         ])
     }
 
