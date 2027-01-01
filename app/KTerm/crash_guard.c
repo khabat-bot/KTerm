@@ -37,7 +37,28 @@ void kterm_clear_pending_interrupt(void) {
     g_pending_interrupt = 0;
 }
 
-int kterm_open_output_pty(int *masterOut, int *slaveOut) {
+int kterm_set_pty_size(int fd, int rows, int columns) {
+    if (fd < 0) {
+        return -1;
+    }
+    if (rows < 1) {
+        rows = 1;
+    } else if (rows > 65535) {
+        rows = 65535;
+    }
+    if (columns < 1) {
+        columns = 1;
+    } else if (columns > 65535) {
+        columns = 65535;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)columns;
+    return ioctl(fd, TIOCSWINSZ, &ws);
+}
+
+int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) {
     if (masterOut == NULL || slaveOut == NULL) {
         return -1;
     }
@@ -68,11 +89,7 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut) {
         tio.c_cflag |= CS8;
         tcsetattr(slave, TCSANOW, &tio);
     }
-    struct winsize ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.ws_row = 24;
-    ws.ws_col = 80;
-    ioctl(slave, TIOCSWINSZ, &ws);
+    kterm_set_pty_size(slave, rows, columns);
     *masterOut = master;
     *slaveOut = slave;
     return 0;

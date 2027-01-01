@@ -24,8 +24,13 @@ void kterm_interrupt_program(void);
 void kterm_clear_pending_interrupt(void);
 
 /* Opens a pseudo terminal pair for a program's stdout and stderr, so programs
- * see a terminal and emit colors. Returns 0 on success and writes the fds. */
-int kterm_open_output_pty(int *masterOut, int *slaveOut);
+ * see a terminal with the given rows and columns and emit colors. Returns 0
+ * on success and writes the fds. */
+int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns);
+
+/* Sets the terminal window size on a pty file descriptor so programs that
+ * query it see the current view size. Returns 0 on success. */
+int kterm_set_pty_size(int fd, int rows, int columns);
 
 #ifdef __cplusplus
 }

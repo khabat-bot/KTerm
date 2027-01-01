@@ -98,6 +98,7 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/Shell.swift" \
   "$ROOT/app/KTerm/CurlDownloader.swift" \
   "$ROOT/app/KTerm/EditorViewController.swift" \
+  "$ROOT/app/KTerm/SettingsViewController.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \
   "$OBJ/signer_shim.o" \
@@ -110,6 +111,7 @@ echo "==> Compiling Swift app"
   -larchive \
   -lc++ \
   -framework UIKit \
+  -framework CoreText \
   -framework Security \
   -framework CryptoKit
 

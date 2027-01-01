@@ -1,4 +1,5 @@
 import UIKit
+import CoreText
 
 // Extra-key button that clearly shows press and sticky (Ctrl) state.
 private final class TerminalKeyButton: UIButton {
@@ -32,14 +33,16 @@ private final class TerminalKeyButton: UIButton {
 
 // Full-screen terminal. Output, the prompt, and the line being typed all live
 // in one text view, so the typed line sits at the end of the output.
-final class TerminalViewController: UIViewController, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+final class TerminalViewController: UIViewController, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIAdaptivePresentationControllerDelegate {
     private let model = ConsoleModel()
 
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
+    private let settingsButton = UIButton(type: .system)
 
-    private let bodyFont: UIFont = UIFont(name: "Menlo-Regular", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
-    private let promptFont: UIFont = UIFont(name: "Menlo-Bold", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .bold)
+    private var fontSize: CGFloat = TerminalSettings.fontSize
+    private var bodyFont: UIFont { TerminalSettings.bodyFont(size: fontSize) }
+    private var promptFont: UIFont { TerminalSettings.promptFont(size: fontSize) }
 
     private let background = UIColor(red: 0.035, green: 0.040, blue: 0.045, alpha: 1)
     private let barBackground = UIColor(red: 0.06, green: 0.07, blue: 0.08, alpha: 1)
@@ -50,11 +53,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private let folderColor = UIColor(red: 0.40, green: 0.72, blue: 1.0, alpha: 1)
     private let promptTextColor = UIColor(red: 0.92, green: 0.94, blue: 0.92, alpha: 1)
 
-    private lazy var inputAttributes: [NSAttributedString.Key: Any] = [
-        .font: bodyFont,
-        .foregroundColor: inputColor,
-    ]
+    private var inputAttributes: [NSAttributedString.Key: Any] {
+        [
+            .font: bodyFont,
+            .foregroundColor: inputColor,
+        ]
+    }
     private let ansiRenderer = AnsiTextRenderer()
+    private var lastReportedColumns = 0
+    private var lastReportedRows = 0
 
     // Text storage layout:
     // [0 ..< committedLength)            output
@@ -118,6 +125,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if !textView.isFirstResponder {
             textView.becomeFirstResponder()
         }
+        updateTerminalSize()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateTerminalSize()
     }
 
     // MARK: - Setup
@@ -162,6 +175,24 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.text = ""
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
+
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        if let gear = UIImage(systemName: "gearshape.fill", withConfiguration: symbolConfig) {
+            settingsButton.setImage(gear, for: .normal)
+        } else {
+            settingsButton.setTitle("Aa", for: .normal)
+            settingsButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        }
+        settingsButton.tintColor = .white
+        settingsButton.setTitleColor(.white, for: .normal)
+        settingsButton.backgroundColor = barBackground.withAlphaComponent(0.88)
+        settingsButton.layer.cornerRadius = 18
+        settingsButton.layer.borderWidth = 0.5
+        settingsButton.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        settingsButton.accessibilityLabel = "Settings"
+        settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
+        view.addSubview(settingsButton)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(terminalTapped(_:)))
         tap.numberOfTapsRequired = 1
@@ -243,7 +274,118 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            settingsButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            settingsButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -8),
+            settingsButton.widthAnchor.constraint(equalToConstant: 36),
+            settingsButton.heightAnchor.constraint(equalToConstant: 36),
         ])
+    }
+
+    // MARK: - Settings and terminal size
+
+    @objc private func settingsTapped() {
+        let settings = SettingsViewController()
+        settings.onFontSizeChange = { [weak self] size in
+            self?.applyFontSize(size)
+        }
+        settings.onClose = { [weak self] in
+            self?.finishSettingsPresentation()
+        }
+        let nav = UINavigationController(rootViewController: settings)
+        nav.overrideUserInterfaceStyle = .dark
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true) { [weak self, weak nav] in
+            nav?.presentationController?.delegate = self
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finishSettingsPresentation()
+    }
+
+    private func finishSettingsPresentation() {
+        ensureFirstResponder()
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
+    }
+
+    private func applyFontSize(_ size: CGFloat) {
+        let clamped = TerminalSettings.clamp(size)
+        guard abs(clamped - fontSize) > 0.01 else { return }
+        fontSize = clamped
+        TerminalSettings.fontSize = clamped
+
+        let storage = textView.textStorage
+        let fullRange = NSRange(location: 0, length: storage.length)
+        var boldRanges: [NSRange] = []
+        if fullRange.length > 0 {
+            storage.enumerateAttribute(.font, in: fullRange, options: []) { value, range, _ in
+                guard let font = value as? UIFont else { return }
+                let isBold = font.fontName.localizedCaseInsensitiveContains("Bold")
+                    || font.fontDescriptor.symbolicTraits.contains(.traitBold)
+                if isBold {
+                    boldRanges.append(range)
+                }
+            }
+        }
+
+        isMutatingText = true
+        storage.beginEditing()
+        if fullRange.length > 0 {
+            storage.addAttribute(.font, value: bodyFont, range: fullRange)
+            for range in boldRanges {
+                storage.addAttribute(.font, value: promptFont, range: range)
+            }
+        }
+        storage.endEditing()
+        isMutatingText = false
+        textView.font = bodyFont
+        textView.typingAttributes = inputAttributes
+        textView.setNeedsLayout()
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
+        scrollCursorIntoViewIfNeeded()
+    }
+
+    private func updateTerminalSize(force: Bool = false) {
+        guard let size = computedTerminalSize() else { return }
+        if !force && size.columns == lastReportedColumns && size.rows == lastReportedRows {
+            return
+        }
+        lastReportedColumns = size.columns
+        lastReportedRows = size.rows
+        model.setTerminalSize(columns: size.columns, rows: size.rows)
+    }
+
+    private func computedTerminalSize() -> (columns: Int, rows: Int)? {
+        let bounds = textView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let font = bodyFont
+        let glyphWidth = glyphAdvanceWidth(for: font)
+        let lineHeight = font.lineHeight
+        guard glyphWidth > 0, lineHeight > 0 else { return nil }
+        let insets = textView.textContainerInset
+        let padding = textView.textContainer.lineFragmentPadding
+        let availableWidth = bounds.width - insets.left - insets.right - padding * 2
+        let availableHeight = bounds.height - insets.top - insets.bottom
+        guard availableWidth > 0, availableHeight > 0 else { return nil }
+        let columns = max(1, Int(floor(availableWidth / glyphWidth)))
+        let rows = max(1, Int(floor(availableHeight / lineHeight)))
+        return (columns, rows)
+    }
+
+    private func glyphAdvanceWidth(for font: UIFont) -> CGFloat {
+        let ctFont = font as CTFont
+        var character = ("M" as NSString).character(at: 0)
+        var glyph: CGGlyph = 0
+        if CTFontGetGlyphsForCharacters(ctFont, &character, &glyph, 1) {
+            var advance = CGSize.zero
+            _ = CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &advance, 1)
+            if advance.width > 0 {
+                return advance.width
+            }
+        }
+        return ("M" as NSString).size(withAttributes: [.font: font]).width
     }
 
     // MARK: - Prompt and tail
@@ -744,6 +886,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         stickToBottom = true
         detachTailForAction()
+        updateTerminalSize(force: true)
         model.submit(line)
         attachFreshTail()
         ensureFirstResponder()
