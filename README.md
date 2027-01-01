@@ -68,7 +68,7 @@ game.ipa
 - One guest app runs at a time. The guest uses a persistent data container under KTerm's Application Support folder.
 - The loader approach, bundle/Info.plist hooks, data container handling, and UIKit lifecycle technique come from [LiveContainer](https://github.com/LiveContainer/LiveContainer). The hard work on the loader is theirs.
 
-CI builds a small signed-on-device test guest app as the `KTerm-sample-guest-ipa` artifact (unzip it to get `SampleGuest.ipa`).
+CI builds a small test guest app as the `KTerm-sample-guest-ipa` artifact (unzip it to get `SampleGuest.ipa`). Copy it to `Documents/Apps` and rename it to `game.ipa`, then type `game.ipa` or `./game.ipa` to try it.
 
 ## Install packages with km
 
@@ -232,7 +232,7 @@ The run summary shows which mode was used.
 
 KTerm is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0), because it uses code and techniques from LiveContainer (also AGPL-3.0). See [LICENSE](LICENSE).
 
-- [LiveContainer](https://github.com/LiveContainer/LiveContainer) is the reference for the loader: the hard work on loading guest apps, bundle/CFBundle hooks, data containers, and the UIKit lifecycle is theirs. Parts of `GuestHooks.m`, `MachOUtils`, and the loader approach are adapted from LiveContainer (AGPL-3.0).
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer) is the reference for the loader: the hard work on loading guest apps, bundle/CFBundle hooks, data containers, and the UIKit lifecycle is theirs. Parts of `GuestHooks.m` and the loader approach are adapted from LiveContainer (AGPL-3.0).
 - [litehook](https://github.com/LiveContainer/litehook) (MIT, Lars Fröder) provides symbol rebinding used by the guest launcher.
 - [MacBridge](https://github.com/liaojinxuan666-eng/MacBridge) for the idea of loading compiled arm64 code on sideloaded iOS.
 - [zstd](https://github.com/facebook/zstd) (BSD/GPLv2) provides the bundled single-file decompressor for zstd-compressed `.deb` payloads.

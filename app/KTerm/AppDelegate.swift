@@ -28,9 +28,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         if !fm.fileExists(atPath: docs.path) {
             try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
         }
-        try? fm.createDirectory(at: docs.appendingPathComponent("Apps", isDirectory: true), withIntermediateDirectories: true)
         let existing = (try? fm.contentsOfDirectory(atPath: docs.path)) ?? []
         let hasFiles = existing.contains { !$0.hasPrefix(".") }
+        try? fm.createDirectory(at: docs.appendingPathComponent("Apps", isDirectory: true), withIntermediateDirectories: true)
         if hasFiles { return }
         let readme = docs.appendingPathComponent("README.txt")
         try? starterReadme.write(to: readme, atomically: true, encoding: .utf8)
