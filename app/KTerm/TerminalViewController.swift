@@ -30,13 +30,74 @@ private final class TerminalKeyButton: UIButton {
     }
 }
 
+// Floating Copy menu shown while text is selected. It lives outside the
+// scrollable text view so it stays reachable while dragging or scrolling.
+private final class TerminalCopyMenuView: UIView {
+    static let preferredSize = CGSize(width: 88, height: 40)
+    let copyButton = UIButton(type: .system)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.16, green: 0.17, blue: 0.19, alpha: 0.97)
+        layer.cornerRadius = 12
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.setTitle("Copy", for: .normal)
+        copyButton.setTitleColor(.white, for: .normal)
+        copyButton.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
+        copyButton.accessibilityLabel = "Copy selected text"
+        addSubview(copyButton)
+
+        NSLayoutConstraint.activate([
+            copyButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            copyButton.topAnchor.constraint(equalTo: topAnchor),
+            copyButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var canBecomeFirstResponder: Bool { false }
+
+    func flashCopied() {
+        copyButton.setTitle("Copied", for: .normal)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            self?.copyButton.setTitle("Copy", for: .normal)
+        }
+    }
+}
+
 // Full-screen terminal. Output, the prompt, and the line being typed all live
 // in one text view, so the typed line sits at the end of the output.
-final class TerminalViewController: UIViewController, UITextViewDelegate, UIScrollViewDelegate {
+final class TerminalViewController: UIViewController, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let model = ConsoleModel()
 
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
+    private let copyMenuView = TerminalCopyMenuView()
+
+    private struct SelectionAnchors {
+        let first: CGRect
+        let last: CGRect
+        let minX: CGFloat
+        let maxX: CGFloat
+    }
+
+    private var selectionAnchorCache: (range: NSRange, anchors: SelectionAnchors)?
+    private var lastLayoutWidth: CGFloat = 0
+    private var pendingTapResolution: DispatchWorkItem?
+    private var pendingCursorSnap: DispatchWorkItem?
+    private var isPreservingSelectionScroll = false
 
     private let bodyFont: UIFont = UIFont(name: "Menlo-Regular", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
     private let promptFont: UIFont = UIFont(name: "Menlo-Bold", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .bold)
@@ -120,9 +181,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if stickToBottom {
+        let width = textView.bounds.width
+        if abs(width - lastLayoutWidth) > 0.5 {
+            lastLayoutWidth = width
+            selectionAnchorCache = nil
+        }
+        if stickToBottom && !hasActiveSelection {
             scrollToBottom(animated: false)
         }
+        syncCopyMenu()
     }
 
     // MARK: - Setup
@@ -151,6 +218,21 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.smartQuotesType = .no
         textView.smartDashesType = .no
         textView.smartInsertDeleteType = .no
+        if #available(iOS 17.0, *) {
+            textView.inlinePredictionType = .no
+        }
+        if #available(iOS 18.0, *) {
+            textView.writingToolsBehavior = .none
+            textView.mathExpressionCompletionType = .no
+        }
+        if #available(iOS 27.0, *) {
+            // grammarCheckingType is new in iOS 27; set it by name so older SDKs build.
+            if textView.responds(to: Selector(("grammarCheckingType"))) {
+                textView.setValue(NSNumber(value: 1), forKey: "grammarCheckingType")
+            }
+        }
+        textView.inputAssistantItem.leadingBarButtonGroups = []
+        textView.inputAssistantItem.trailingBarButtonGroups = []
         textView.keyboardType = .asciiCapable
         textView.returnKeyType = .send
         textView.delegate = self
@@ -158,6 +240,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.text = ""
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
+
+        copyMenuView.copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
+        view.addSubview(copyMenuView)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(terminalTapped(_:)))
+        tap.numberOfTapsRequired = 1
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        textView.addGestureRecognizer(tap)
     }
 
     private func configureKeyButton(_ button: TerminalKeyButton, title: String, action: Selector, label: String) {
@@ -238,6 +331,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private var inputStart: Int {
         committedLength + promptLength
+    }
+
+    private var hasActiveSelection: Bool {
+        textView.selectedRange.length > 0
     }
 
     private func inputLength() -> Int {
@@ -341,6 +438,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func renderTail(prompt: String, input: String, cursorOffset: Int?) {
         guard !tailDetached else { return }
         let storage = textView.textStorage
+        let oldSelection = textView.selectedRange
+        let oldInputStart = inputStart
+        let oldCursorOffset = lastCursorOffset
         isMutatingText = true
         storage.beginEditing()
         if storage.length > committedLength {
@@ -355,12 +455,35 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         storage.endEditing()
         promptLength = promptAttr.length
         tailAttached = true
-        let clamped = max(0, min(cursorOffset ?? inputAttr.length, inputAttr.length))
-        lastCursorOffset = clamped
-        setSelection(NSRange(location: inputStart + clamped, length: 0))
+        let inputUnits = inputAttr.length
+        var desiredSelection: NSRange
+        var newCursorOffset: Int
+        if oldSelection.length > 0 {
+            let oldEnd = oldSelection.location + oldSelection.length
+            if oldEnd <= committedLength {
+                desiredSelection = oldSelection
+                newCursorOffset = oldCursorOffset
+            } else {
+                let relStart = max(0, min(oldSelection.location - oldInputStart, inputUnits))
+                let relEnd = max(relStart, min(oldEnd - oldInputStart, inputUnits))
+                desiredSelection = NSRange(location: inputStart + relStart, length: relEnd - relStart)
+                newCursorOffset = relStart
+            }
+        } else {
+            let clamped = max(0, min(cursorOffset ?? inputUnits, inputUnits))
+            desiredSelection = NSRange(location: inputStart + clamped, length: 0)
+            newCursorOffset = clamped
+        }
+        lastCursorOffset = max(0, min(newCursorOffset, inputUnits))
+        if textView.selectedRange != desiredSelection {
+            setSelection(desiredSelection)
+        }
         isMutatingText = false
         textView.typingAttributes = inputAttributes
-        if stickToBottom {
+        selectionAnchorCache = nil
+        syncCopyMenu()
+        scheduleCursorSnapIfNeeded()
+        if stickToBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
     }
@@ -381,6 +504,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func detachTailForAction() {
         removeTail()
         tailDetached = true
+        selectionAnchorCache = nil
+        cancelPendingCursorSnap()
+        hideCopyMenu()
+        if textView.selectedRange.length > 0 {
+            setSelection(NSRange(location: textView.textStorage.length, length: 0))
+        }
     }
 
     private func attachFreshTail(input: String = "", cursorOffset: Int? = nil) {
@@ -408,6 +537,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if !tailDetached {
             renderTail(prompt: model.promptText, input: input, cursorOffset: cursor)
         }
+        selectionAnchorCache = nil
+        hideCopyMenu()
         stickToBottom = true
     }
 
@@ -441,6 +572,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         setSelection(NSRange(location: inputStart + clampedCursor, length: 0))
         isMutatingText = false
         textView.typingAttributes = inputAttributes
+        selectionAnchorCache = nil
+        syncCopyMenu()
         scrollCursorIntoViewIfNeeded()
     }
 
@@ -582,18 +715,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
     }
 
-    private func keepCursorInInput() {
-        let start = inputStart
-        let end = textView.textStorage.length
-        let selection = textView.selectedRange
-        if selection.length == 0 {
-            if selection.location < start || selection.location > end {
-                let target = min(max(start + lastCursorOffset, start), max(start, end))
-                setSelection(NSRange(location: target, length: 0))
-            }
-        }
-    }
-
     private func applyInputAttributes(to range: NSRange) {
         let storage = textView.textStorage
         let length = storage.length
@@ -605,6 +726,226 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         storage.addAttributes(inputAttributes, range: NSRange(location: location, length: clampedLength))
         storage.endEditing()
         isMutatingText = false
+    }
+
+    // MARK: - Text selection, copy menu, and taps
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    @objc private func terminalTapped(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        if textView.isDecelerating { return }
+        let point = gesture.location(in: textView)
+        pendingTapResolution?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingTapResolution = nil
+            self?.resolveTerminalTap(at: point)
+        }
+        pendingTapResolution = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func resolveTerminalTap(at pointInTextView: CGPoint) {
+        guard !tailDetached else { return }
+        let selection = textView.selectedRange
+        if selection.length > 0 {
+            if isPointNearSelection(pointInTextView, range: selection) {
+                return
+            }
+        } else if selection.location >= inputStart {
+            return
+        }
+        moveCursorToInputLine()
+    }
+
+    private func moveCursorToInputLine() {
+        cancelPendingCursorSnap()
+        let length = inputLength()
+        let offset = max(0, min(lastCursorOffset, length))
+        setSelection(NSRange(location: inputStart + offset, length: 0))
+        textView.typingAttributes = inputAttributes
+        syncCopyMenu()
+    }
+
+    private func cancelPendingCursorSnap() {
+        pendingCursorSnap?.cancel()
+        pendingCursorSnap = nil
+    }
+
+    private func scheduleCursorSnapIfNeeded() {
+        cancelPendingCursorSnap()
+        let selection = textView.selectedRange
+        guard selection.length == 0, selection.location < inputStart, !tailDetached else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingCursorSnap = nil
+            guard !self.tailDetached else { return }
+            let current = self.textView.selectedRange
+            guard current.length == 0, current.location < self.inputStart else { return }
+            self.moveCursorToInputLine()
+        }
+        pendingCursorSnap = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    private func isPointNearSelection(_ point: CGPoint, range: NSRange) -> Bool {
+        guard let anchors = selectionAnchors(for: range) else { return false }
+        let edgePadding: CGFloat = 6
+        let inBounds = point.x >= anchors.minX - edgePadding
+            && point.x <= anchors.maxX + edgePadding
+            && point.y >= anchors.first.minY - edgePadding
+            && point.y <= anchors.last.maxY + edgePadding
+        if inBounds, textView.characterRange(at: point) != nil {
+            return true
+        }
+        // Touching either selection handle should keep the selection intact.
+        let radiusSquared: CGFloat = 38 * 38
+        let startDX = point.x - anchors.first.minX
+        let startDY = point.y - anchors.first.midY
+        if startDX * startDX + startDY * startDY <= radiusSquared {
+            return true
+        }
+        let endDX = point.x - anchors.last.maxX
+        let endDY = point.y - anchors.last.midY
+        return endDX * endDX + endDY * endDY <= radiusSquared
+    }
+
+    @objc private func copySelectionTapped() {
+        let range = textView.selectedRange
+        let storage = textView.textStorage
+        let location = max(0, min(range.location, storage.length))
+        let length = max(0, min(range.length, storage.length - location))
+        guard length > 0 else {
+            hideCopyMenu()
+            return
+        }
+        let selected = storage.attributedSubstring(
+            from: NSRange(location: location, length: length)
+        ).string
+        UIPasteboard.general.string = selected
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copyMenuView.flashCopied()
+        syncCopyMenu()
+    }
+
+    private func syncCopyMenu() {
+        guard tailAttached, !tailDetached else {
+            hideCopyMenu()
+            return
+        }
+        let range = textView.selectedRange
+        guard range.length > 0 else {
+            hideCopyMenu()
+            return
+        }
+        layoutCopyMenu(for: range)
+    }
+
+    private func hideCopyMenu() {
+        if !copyMenuView.isHidden {
+            copyMenuView.isHidden = true
+        }
+    }
+
+    private func layoutCopyMenu(for range: NSRange) {
+        let size = TerminalCopyMenuView.preferredSize
+        let visible = textView.frame
+        guard visible.width > size.width + 16, visible.height > size.height + 16 else {
+            hideCopyMenu()
+            return
+        }
+        var centerX = visible.midX
+        var menuY = visible.minY + 8
+        if let anchors = selectionAnchors(for: range) {
+            let firstView = textView.convert(anchors.first, to: view)
+            let lastView = textView.convert(anchors.last, to: view)
+            let firstVisible = firstView.maxY > visible.minY && firstView.minY < visible.maxY
+            let lastVisible = lastView.maxY > visible.minY && lastView.minY < visible.maxY
+            let margin: CGFloat = 8
+            if firstVisible {
+                centerX = firstView.midX
+                let aboveY = firstView.minY - size.height - margin
+                if aboveY >= visible.minY + 4 {
+                    menuY = aboveY
+                } else if lastVisible {
+                    let belowY = lastView.maxY + margin
+                    if belowY + size.height <= visible.maxY - 4 {
+                        menuY = belowY
+                    } else {
+                        menuY = visible.minY + margin
+                    }
+                } else {
+                    menuY = visible.minY + margin
+                }
+            } else if lastVisible {
+                centerX = lastView.midX
+                let belowY = lastView.maxY + margin
+                if belowY + size.height <= visible.maxY - 4 {
+                    menuY = belowY
+                } else {
+                    menuY = visible.maxY - size.height - margin
+                }
+            } else if lastView.maxY <= visible.minY {
+                // Selection scrolled above the visible area: stay reachable at the top.
+                centerX = visible.midX
+                menuY = visible.minY + margin
+            } else if firstView.minY >= visible.maxY {
+                // Selection scrolled below the visible area: stay reachable at the bottom.
+                centerX = visible.midX
+                menuY = visible.maxY - size.height - margin
+            } else {
+                // Selection covers the visible area.
+                centerX = visible.midX
+                menuY = visible.minY + margin
+            }
+        }
+        let marginX: CGFloat = 8
+        let safeFrame = view.safeAreaLayoutGuide.layoutFrame
+        let minX = max(visible.minX, safeFrame.minX) + marginX
+        let maxX = min(visible.maxX, safeFrame.maxX) - size.width - marginX
+        let rawX = centerX - size.width / 2
+        let x: CGFloat
+        if minX <= maxX {
+            x = max(minX, min(rawX, maxX))
+        } else {
+            x = max(visible.minX + marginX, min(rawX, visible.maxX - size.width - marginX))
+        }
+        let y = max(visible.minY + 4, min(menuY, visible.maxY - size.height - 4))
+        let newFrame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        if copyMenuView.frame != newFrame {
+            copyMenuView.frame = newFrame
+        }
+        if copyMenuView.isHidden {
+            copyMenuView.isHidden = false
+        }
+    }
+
+    private func selectionAnchors(for range: NSRange) -> SelectionAnchors? {
+        if let cache = selectionAnchorCache, cache.range == range {
+            return cache.anchors
+        }
+        guard range.length > 0, let selectedRange = textView.selectedTextRange else { return nil }
+        let rects = textView.selectionRects(for: selectedRange)
+            .map { $0.rect }
+            .filter { !$0.isNull && !$0.isInfinite && $0.width > 0.5 && $0.height > 0.5 }
+        guard let first = rects.min(by: { $0.minY < $1.minY }),
+              let last = rects.max(by: { $0.maxY < $1.maxY }) else {
+            return nil
+        }
+        var minX = first.minX
+        var maxX = first.maxX
+        for rect in rects {
+            minX = min(minX, rect.minX)
+            maxX = max(maxX, rect.maxX)
+        }
+        let anchors = SelectionAnchors(first: first, last: last, minX: minX, maxX: maxX)
+        selectionAnchorCache = (range: range, anchors: anchors)
+        return anchors
     }
 
     // MARK: - History
@@ -1176,38 +1517,50 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             pendingStyleRange = nil
             applyInputAttributes(to: range)
         }
-        keepCursorInInput()
         let selection = textView.selectedRange
-        if selection.length == 0 {
+        if selection.length == 0, selection.location >= inputStart {
             lastCursorOffset = max(0, min(selection.location - inputStart, inputLength()))
         }
-        if stickToBottom {
-            scheduleScrollToBottom()
+        syncCopyMenu()
+        if !hasActiveSelection {
+            if selection.length == 0, selection.location >= inputStart {
+                if stickToBottom {
+                    scheduleScrollToBottom()
+                }
+                scrollCursorIntoViewIfNeeded()
+            }
         }
-        scrollCursorIntoViewIfNeeded()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
         guard textView === self.textView, !isMutatingText, !tailDetached else { return }
-        let start = inputStart
-        let end = textView.textStorage.length
-        guard end >= start else { return }
         let selection = textView.selectedRange
         if selection.length == 0 {
-            if selection.location < start {
-                let target = min(start + lastCursorOffset, end)
-                if selection.location != target {
-                    textView.selectedRange = NSRange(location: target, length: 0)
-                }
-                return
-            }
-            if selection.location <= end {
-                lastCursorOffset = selection.location - start
+            if selection.location >= inputStart && selection.location <= inputStart + inputLength() {
+                lastCursorOffset = selection.location - inputStart
                 textView.typingAttributes = inputAttributes
             }
-        } else if selection.location >= start && selection.location <= end {
-            lastCursorOffset = min(selection.location - start, max(0, end - start))
         }
+        syncCopyMenu()
+        scheduleCursorSnapIfNeeded()
+    }
+
+    func textView(
+        _ textView: UITextView,
+        editMenuForTextIn range: NSRange,
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        // The terminal presents its own persistent Copy menu instead.
+        return UIMenu(children: [])
+    }
+
+    @available(iOS 26.0, *)
+    func textView(
+        _ textView: UITextView,
+        editMenuForTextInRanges ranges: [NSValue],
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        return UIMenu(children: [])
     }
 
     // MARK: - Output
@@ -1216,41 +1569,56 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         guard !text.isEmpty else { return }
         let attributed = attributedOutput(text, style: style)
         let storage = textView.textStorage
-        let savedCursor = currentCursorOffset()
-        let savedSelection = textView.selectedRange
-        let hadSelection = savedSelection.length > 0
+        let oldSelection = textView.selectedRange
+        let hadRangedSelection = oldSelection.length > 0
+        let savedContentOffset = textView.contentOffset
         let wasAtBottom = stickToBottom
-        let oldCommittedLength = committedLength
+        let insertionPoint = committedLength
+        let delta = attributed.length
 
         isMutatingText = true
         storage.beginEditing()
-        storage.insert(attributed, at: committedLength)
+        storage.insert(attributed, at: insertionPoint)
         storage.endEditing()
-        committedLength += attributed.length
+        committedLength += delta
+        if hadRangedSelection && textView.contentOffset != savedContentOffset {
+            isPreservingSelectionScroll = true
+            textView.setContentOffset(savedContentOffset, animated: false)
+            isPreservingSelectionScroll = false
+        }
 
         if tailAttached {
-            let newStart = committedLength + promptLength
-            if hadSelection {
-                if savedSelection.location + savedSelection.length <= oldCommittedLength {
-                    setSelection(savedSelection)
-                } else {
-                    let shiftedStart = max(newStart, min(savedSelection.location + attributed.length, storage.length))
-                    let shiftedEnd = max(shiftedStart, min(savedSelection.location + savedSelection.length + attributed.length, storage.length))
-                    setSelection(NSRange(location: shiftedStart, length: shiftedEnd - shiftedStart))
+            var desired = oldSelection
+            let selectionStart = oldSelection.location
+            let selectionEnd = oldSelection.location + oldSelection.length
+            if oldSelection.length == 0 {
+                if selectionStart >= insertionPoint {
+                    desired = NSRange(location: selectionStart + delta, length: 0)
                 }
+            } else if selectionEnd <= insertionPoint {
+                desired = oldSelection
+            } else if selectionStart >= insertionPoint {
+                desired = NSRange(location: selectionStart + delta, length: oldSelection.length)
             } else {
-                lastCursorOffset = savedCursor
-                setSelection(NSRange(location: newStart + savedCursor, length: 0))
+                desired = NSRange(location: selectionStart, length: oldSelection.length + delta)
+            }
+            if textView.selectedRange != desired {
+                setSelection(desired)
+            }
+            if desired.length == 0 && desired.location >= inputStart {
+                lastCursorOffset = max(0, min(desired.location - inputStart, inputLength()))
             }
         }
         isMutatingText = false
+        syncCopyMenu()
         trimOutputIfNeeded()
-        if wasAtBottom {
+        if wasAtBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
     }
 
     private func trimOutputIfNeeded() {
+        guard !hasActiveSelection else { return }
         guard committedLength > maxOutputChars else { return }
         let target = maxOutputChars * 2 / 3
         let dropCount = committedLength - target
@@ -1272,15 +1640,16 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))
         }
         isMutatingText = false
+        selectionAnchorCache = nil
     }
 
     private func scheduleScrollToBottom() {
-        guard stickToBottom, !scrollScheduled else { return }
+        guard stickToBottom, !hasActiveSelection, !scrollScheduled else { return }
         scrollScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.scrollScheduled = false
-            if self.stickToBottom {
+            if self.stickToBottom && !self.hasActiveSelection {
                 self.scrollToBottom(animated: false)
             }
         }
@@ -1309,6 +1678,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func scrollCursorIntoViewIfNeeded() {
         guard tailAttached, !tailDetached else { return }
+        let selection = textView.selectedRange
+        guard selection.length == 0, selection.location >= inputStart else { return }
         let length = textView.textStorage.length
         let location = min(max(0, inputStart + lastCursorOffset), length)
         textView.scrollRangeToVisible(NSRange(location: location, length: 0))
@@ -1317,8 +1688,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         // Only react to the user's own scrolling.
         guard scrollView === textView else { return }
+        if isPreservingSelectionScroll {
+            return
+        }
         if scrollView.isTracking || scrollView.isDecelerating {
             stickToBottom = isNearBottom()
+        }
+        if hasActiveSelection {
+            syncCopyMenu()
         }
     }
 }
