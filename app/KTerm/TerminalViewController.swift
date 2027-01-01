@@ -30,6 +30,383 @@ private final class TerminalKeyButton: UIButton {
     }
 }
 
+// Floating Copy button shown while text is selected. It lives outside the
+// scrollable text view so it stays reachable while dragging handles or when
+// the selection has been scrolled off screen.
+private final class TerminalCopyMenuView: UIView {
+    static let preferredSize = CGSize(width: 86, height: 40)
+    let copyButton = UIButton(type: .system)
+    private var feedbackWorkItem: DispatchWorkItem?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.16, green: 0.17, blue: 0.19, alpha: 0.97)
+        layer.cornerRadius = 12
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.35
+        layer.shadowRadius = 8
+        layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.setTitle("Copy", for: .normal)
+        copyButton.setTitleColor(.white, for: .normal)
+        copyButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        copyButton.accessibilityLabel = "Copy selected text"
+        addSubview(copyButton)
+
+        NSLayoutConstraint.activate([
+            copyButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            copyButton.topAnchor.constraint(equalTo: topAnchor),
+            copyButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var canBecomeFirstResponder: Bool { false }
+
+    func flashCopied() {
+        feedbackWorkItem?.cancel()
+        copyButton.setTitle("Copied", for: .normal)
+        let work = DispatchWorkItem { [weak self] in
+            self?.copyButton.setTitle("Copy", for: .normal)
+        }
+        feedbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+    }
+}
+
+// ANSI SGR state for program output. The stream renderer keeps an incomplete
+// escape sequence across chunk boundaries so split sequences do not leak as
+// raw text.
+private struct TerminalAnsiStyle {
+    var foreground: UIColor?
+    var background: UIColor?
+    var bold = false
+    var faint = false
+    var italic = false
+    var underline = false
+    var strikethrough = false
+    var reverse = false
+
+    mutating func reset() {
+        foreground = nil
+        background = nil
+        bold = false
+        faint = false
+        italic = false
+        underline = false
+        strikethrough = false
+        reverse = false
+    }
+}
+
+private enum TerminalAnsiPalette {
+    static let normal: [UIColor] = [
+        UIColor(red: 0.24, green: 0.26, blue: 0.28, alpha: 1),
+        UIColor(red: 0.87, green: 0.32, blue: 0.32, alpha: 1),
+        UIColor(red: 0.48, green: 0.78, blue: 0.39, alpha: 1),
+        UIColor(red: 0.90, green: 0.76, blue: 0.42, alpha: 1),
+        UIColor(red: 0.38, green: 0.58, blue: 0.90, alpha: 1),
+        UIColor(red: 0.76, green: 0.45, blue: 0.86, alpha: 1),
+        UIColor(red: 0.35, green: 0.75, blue: 0.78, alpha: 1),
+        UIColor(red: 0.80, green: 0.82, blue: 0.80, alpha: 1),
+    ]
+
+    static let bright: [UIColor] = [
+        UIColor(red: 0.45, green: 0.49, blue: 0.52, alpha: 1),
+        UIColor(red: 1.00, green: 0.45, blue: 0.45, alpha: 1),
+        UIColor(red: 0.70, green: 0.92, blue: 0.55, alpha: 1),
+        UIColor(red: 1.00, green: 0.86, blue: 0.48, alpha: 1),
+        UIColor(red: 0.55, green: 0.74, blue: 1.00, alpha: 1),
+        UIColor(red: 0.90, green: 0.60, blue: 0.98, alpha: 1),
+        UIColor(red: 0.55, green: 0.88, blue: 0.93, alpha: 1),
+        UIColor(red: 0.97, green: 0.98, blue: 0.97, alpha: 1),
+    ]
+
+    static func color256(_ value: Int) -> UIColor {
+        let index = max(0, min(value, 255))
+        if index < 8 { return normal[index] }
+        if index < 16 { return bright[index - 8] }
+        if index < 232 {
+            let cube = index - 16
+            let levels: [CGFloat] = [0, 95.0 / 255.0, 135.0 / 255.0, 175.0 / 255.0, 215.0 / 255.0, 1]
+            return UIColor(
+                red: levels[cube / 36],
+                green: levels[(cube / 6) % 6],
+                blue: levels[cube % 6],
+                alpha: 1
+            )
+        }
+        let gray = CGFloat(8 + (index - 232) * 10) / 255.0
+        return UIColor(white: gray, alpha: 1)
+    }
+
+    static func rgb(_ r: Int, _ g: Int, _ b: Int) -> UIColor {
+        UIColor(
+            red: CGFloat(max(0, min(255, r))) / 255.0,
+            green: CGFloat(max(0, min(255, g))) / 255.0,
+            blue: CGFloat(max(0, min(255, b))) / 255.0,
+            alpha: 1
+        )
+    }
+}
+
+private final class TerminalAnsiRenderer {
+    private var style = TerminalAnsiStyle()
+    private var pending = ""
+
+    func reset() {
+        style.reset()
+        pending = ""
+    }
+
+    func render(
+        _ text: String,
+        regularFont: UIFont,
+        boldFont: UIFont,
+        defaultForeground: UIColor,
+        defaultBackground: UIColor
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let combined = pending + text
+        pending = ""
+        var index = combined.startIndex
+        while index < combined.endIndex {
+            let character = combined[index]
+            if character == "\u{1B}" {
+                let next = combined.index(after: index)
+                guard next < combined.endIndex else {
+                    pending = String(combined[index...])
+                    break
+                }
+                let code = combined[next]
+                if code == "[" {
+                    let parsed = parseCSI(in: combined, start: combined.index(after: next))
+                    if let end = parsed.end {
+                        if let params = parsed.parameters {
+                            applySGR(params)
+                        }
+                        index = end
+                    } else {
+                        pending = String(combined[index...])
+                        break
+                    }
+                } else if code == "]" {
+                    let end = parseOSC(in: combined, start: combined.index(after: next))
+                    if let end = end {
+                        index = end
+                    } else {
+                        pending = String(combined[index...])
+                        break
+                    }
+                } else if code == "(" || code == ")" || code == "*" || code == "+" || code == "#" || code == "%" || code == "-" || code == "." || code == "/" {
+                    let after = combined.index(after: next)
+                    guard after < combined.endIndex else {
+                        pending = String(combined[index...])
+                        break
+                    }
+                    index = combined.index(after: after)
+                } else {
+                    index = combined.index(after: next)
+                }
+            } else if character == "\u{9B}" {
+                let parsed = parseCSI(in: combined, start: combined.index(after: index))
+                if let end = parsed.end {
+                    if let params = parsed.parameters {
+                        applySGR(params)
+                    }
+                    index = end
+                } else {
+                    pending = String(combined[index...])
+                    break
+                }
+            } else {
+                var plainEnd = combined.index(after: index)
+                while plainEnd < combined.endIndex {
+                    let nextCharacter = combined[plainEnd]
+                    if nextCharacter == "\u{1B}" || nextCharacter == "\u{9B}" { break }
+                    plainEnd = combined.index(after: plainEnd)
+                }
+                let plain = String(combined[index..<plainEnd])
+                if !plain.isEmpty {
+                    result.append(NSAttributedString(
+                        string: plain,
+                        attributes: makeAttributes(
+                            regularFont: regularFont,
+                            boldFont: boldFont,
+                            defaultForeground: defaultForeground,
+                            defaultBackground: defaultBackground
+                        )
+                    ))
+                }
+                index = plainEnd
+            }
+        }
+        return result
+    }
+
+    private func parseCSI(in text: String, start: String.Index) -> (end: String.Index?, parameters: String?) {
+        var scan = start
+        while scan < text.endIndex {
+            guard let scalar = text[scan].unicodeScalars.first else {
+                scan = text.index(after: scan)
+                continue
+            }
+            let value = scalar.value
+            if value >= 0x40 && value <= 0x7E {
+                let final = text[scan]
+                let end = text.index(after: scan)
+                if final == "m" {
+                    return (end, String(text[start..<scan]))
+                }
+                return (end, nil)
+            }
+            scan = text.index(after: scan)
+        }
+        return (nil, nil)
+    }
+
+    private func parseOSC(in text: String, start: String.Index) -> String.Index? {
+        var scan = start
+        while scan < text.endIndex {
+            let character = text[scan]
+            if character == "\u{07}" {
+                return text.index(after: scan)
+            }
+            if character == "\u{1B}" {
+                let after = text.index(after: scan)
+                if after < text.endIndex, text[after] == "\\" {
+                    return text.index(after: after)
+                }
+            }
+            scan = text.index(after: scan)
+        }
+        return nil
+    }
+
+    private func applySGR(_ parameters: String) {
+        if parameters.isEmpty {
+            style.reset()
+            return
+        }
+        let rawParts = parameters.split(separator: ";", omittingEmptySubsequences: false)
+        var codes: [Int] = []
+        codes.reserveCapacity(rawParts.count)
+        for part in rawParts {
+            if part.isEmpty {
+                codes.append(0)
+            } else {
+                codes.append(Int(String(part)) ?? 0)
+            }
+        }
+        var index = 0
+        while index < codes.count {
+            let code = codes[index]
+            switch code {
+            case 0:
+                style.reset()
+            case 1:
+                style.bold = true
+            case 2:
+                style.faint = true
+            case 3:
+                style.italic = true
+            case 4:
+                style.underline = true
+            case 7:
+                style.reverse = true
+            case 9:
+                style.strikethrough = true
+            case 21, 22:
+                style.bold = false
+                style.faint = false
+            case 23:
+                style.italic = false
+            case 24:
+                style.underline = false
+            case 27:
+                style.reverse = false
+            case 29:
+                style.strikethrough = false
+            case 30...37:
+                style.foreground = TerminalAnsiPalette.normal[code - 30]
+            case 39:
+                style.foreground = nil
+            case 40...47:
+                style.background = TerminalAnsiPalette.normal[code - 40]
+            case 49:
+                style.background = nil
+            case 90...97:
+                style.foreground = TerminalAnsiPalette.bright[code - 90]
+            case 100...107:
+                style.background = TerminalAnsiPalette.bright[code - 100]
+            case 38, 48:
+                let isForeground = code == 38
+                if index + 1 < codes.count {
+                    let mode = codes[index + 1]
+                    if mode == 5, index + 2 < codes.count {
+                        let color = TerminalAnsiPalette.color256(codes[index + 2])
+                        if isForeground { style.foreground = color } else { style.background = color }
+                        index += 2
+                    } else if mode == 2, index + 4 < codes.count {
+                        let color = TerminalAnsiPalette.rgb(codes[index + 2], codes[index + 3], codes[index + 4])
+                        if isForeground { style.foreground = color } else { style.background = color }
+                        index += 4
+                    } else {
+                        index += 1
+                    }
+                }
+            default:
+                break
+            }
+            index += 1
+        }
+    }
+
+    private func makeAttributes(
+        regularFont: UIFont,
+        boldFont: UIFont,
+        defaultForeground: UIColor,
+        defaultBackground: UIColor
+    ) -> [NSAttributedString.Key: Any] {
+        var foreground = style.foreground ?? defaultForeground
+        var background = style.background
+        if style.reverse {
+            let swappedForeground = style.background ?? defaultBackground
+            let swappedBackground = style.foreground ?? defaultForeground
+            foreground = swappedForeground
+            background = swappedBackground
+        }
+        if style.faint {
+            foreground = foreground.withAlphaComponent(0.6)
+        }
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: style.bold ? boldFont : regularFont,
+            .foregroundColor: foreground,
+        ]
+        if let background = background {
+            attributes[.backgroundColor] = background
+        }
+        if style.italic {
+            attributes[.obliqueness] = 0.18
+        }
+        if style.underline {
+            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if style.strikethrough {
+            attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+        return attributes
+    }
+}
+
 // Full-screen terminal. Output, the prompt, and the line being typed all live
 // in one text view, so the typed line sits at the end of the output.
 final class TerminalViewController: UIViewController, UITextViewDelegate, UIScrollViewDelegate, UIGestureRecognizerDelegate {
@@ -37,6 +414,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
+    private let copyMenuView = TerminalCopyMenuView()
+    private let ansiRenderer = TerminalAnsiRenderer()
 
     private let bodyFont: UIFont = UIFont(name: "Menlo-Regular", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
     private let promptFont: UIFont = UIFont(name: "Menlo-Bold", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .bold)
@@ -72,6 +451,20 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var stickToBottom = true
     private var scrollScheduled = false
 
+    private var queuedOutput: [(text: String, style: TerminalOutputStyle)] = []
+    private var queuedOutputChars = 0
+    private var pendingTailRefresh = false
+    private var pendingAnsiReset = false
+    private var selectionSettleWorkItem: DispatchWorkItem?
+    private var lastSelectionLength = 0
+
+    private var cutBuffer = ""
+    private var reverseSearchActive = false
+    private var reverseSearchQuery = ""
+    private var reverseSearchSavedInput = ""
+    private var reverseSearchSavedCursor = 0
+    private var reverseSearchMatchIndex: Int?
+
     private let historyKey = "KTerm.commandHistory.v1"
     private let maxHistoryCount = 200
     private var commandHistory: [String] = []
@@ -101,21 +494,43 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         model.onClear = { [weak self] in
             self?.handleModelClear()
         }
-        model.onRunningChange = { [weak self] _ in
-            self?.refreshPrompt()
+        model.onRunningChange = { [weak self] running in
+            self?.handleRunningChange(running)
         }
         model.onPromptChange = { [weak self] in
             self?.refreshPrompt()
         }
         renderTail(prompt: model.promptText, input: "", cursorOffset: 0)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardDidShow(_:)),
+            name: UIResponder.keyboardDidShowNotification,
+            object: nil
+        )
         model.start()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func keyboardDidShow(_ notification: Notification) {
+        suppressKeyboardExtras()
+        syncCopyMenu()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        suppressKeyboardExtras()
         if !textView.isFirstResponder {
             textView.becomeFirstResponder()
         }
+        syncCopyMenu()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        syncCopyMenu()
     }
 
     // MARK: - Setup
@@ -138,28 +553,16 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.textColor = outputColor
         textView.tintColor = accent
         textView.keyboardAppearance = .dark
-        textView.autocapitalizationType = .none
-        textView.autocorrectionType = .no
-        textView.spellCheckingType = .no
-        textView.smartQuotesType = .no
-        textView.smartDashesType = .no
-        textView.smartInsertDeleteType = .no
-        if #available(iOS 17.0, *) {
-            textView.inlinePredictionType = .no
-        }
-        if #available(iOS 18.0, *) {
-            textView.writingToolsBehavior = .none
-            textView.mathExpressionCompletionType = .no
-        }
-        textView.inputAssistantItem.leadingBarButtonGroups = []
-        textView.inputAssistantItem.trailingBarButtonGroups = []
-        textView.keyboardType = .asciiCapable
-        textView.returnKeyType = .send
+        suppressKeyboardExtras()
         textView.delegate = self
         textView.inputAccessoryView = makeAccessoryBar()
         textView.text = ""
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
+
+        copyMenuView.copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
+        copyMenuView.isHidden = true
+        view.addSubview(copyMenuView)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(terminalTapped(_:)))
         tap.numberOfTapsRequired = 1
@@ -168,6 +571,31 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         tap.delaysTouchesEnded = false
         tap.delegate = self
         textView.addGestureRecognizer(tap)
+    }
+
+    private func suppressKeyboardExtras() {
+        if textView.autocapitalizationType != .none { textView.autocapitalizationType = .none }
+        if textView.autocorrectionType != .no { textView.autocorrectionType = .no }
+        if textView.spellCheckingType != .no { textView.spellCheckingType = .no }
+        if textView.smartQuotesType != .no { textView.smartQuotesType = .no }
+        if textView.smartDashesType != .no { textView.smartDashesType = .no }
+        if textView.smartInsertDeleteType != .no { textView.smartInsertDeleteType = .no }
+        if textView.textContentType != nil { textView.textContentType = nil }
+        if #available(iOS 17.0, *) {
+            if textView.inlinePredictionType != .no { textView.inlinePredictionType = .no }
+        }
+        if #available(iOS 18.0, *) {
+            if textView.writingToolsBehavior != .none { textView.writingToolsBehavior = .none }
+            if textView.mathExpressionCompletionType != .no { textView.mathExpressionCompletionType = .no }
+        }
+        if !textView.inputAssistantItem.leadingBarButtonGroups.isEmpty {
+            textView.inputAssistantItem.leadingBarButtonGroups = []
+        }
+        if !textView.inputAssistantItem.trailingBarButtonGroups.isEmpty {
+            textView.inputAssistantItem.trailingBarButtonGroups = []
+        }
+        if textView.keyboardType != .asciiCapable { textView.keyboardType = .asciiCapable }
+        if textView.returnKeyType != .send { textView.returnKeyType = .send }
     }
 
     private func configureKeyButton(_ button: TerminalKeyButton, title: String, action: Selector, label: String) {
@@ -279,6 +707,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             .font: promptFont,
             .foregroundColor: promptTextColor,
         ]
+        if prompt.hasPrefix("(reverse-i-search)") || prompt.hasPrefix("(failed reverse-i-search)") {
+            let failed = prompt.hasPrefix("(failed reverse-i-search)")
+            result.append(NSAttributedString(string: prompt, attributes: [
+                .font: promptFont,
+                .foregroundColor: failed ? errorColor : folderColor,
+            ]))
+            return result
+        }
         if prompt.hasPrefix("user@kterm:") {
             let user = "user@kterm"
             result.append(NSAttributedString(string: user, attributes: [
@@ -345,10 +781,13 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 .foregroundColor: outputColor,
             ])
         case .normal:
-            return NSAttributedString(string: text, attributes: [
-                .font: bodyFont,
-                .foregroundColor: outputColor,
-            ])
+            return ansiRenderer.render(
+                text,
+                regularFont: bodyFont,
+                boldFont: promptFont,
+                defaultForeground: outputColor,
+                defaultBackground: background
+            )
         }
     }
 
@@ -397,6 +836,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         isMutatingText = false
         textView.typingAttributes = inputAttributes
+        syncCopyMenu()
         if stickToBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
@@ -430,12 +870,37 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func refreshPrompt() {
         guard !tailDetached else { return }
+        if hasActiveSelection {
+            pendingTailRefresh = true
+            return
+        }
+        if reverseSearchActive {
+            renderReverseSearchDisplay()
+            return
+        }
         let input = tailAttached ? currentInputText() : ""
         let cursor = tailAttached ? currentCursorOffset() : input.utf16.count
         renderTail(prompt: model.promptText, input: input, cursorOffset: cursor)
     }
 
+    private func handleRunningChange(_ running: Bool) {
+        if !running {
+            if hasActiveSelection || !queuedOutput.isEmpty {
+                pendingAnsiReset = true
+            } else {
+                ansiRenderer.reset()
+            }
+        }
+        refreshPrompt()
+    }
+
     private func handleModelClear() {
+        cancelSelectionSettle()
+        queuedOutput.removeAll(keepingCapacity: false)
+        queuedOutputChars = 0
+        pendingTailRefresh = false
+        pendingAnsiReset = false
+        ansiRenderer.reset()
         let hadTail = tailAttached && !tailDetached
         let input = hadTail ? currentInputText() : ""
         let cursor = hadTail ? currentCursorOffset() : 0
@@ -449,6 +914,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             renderTail(prompt: model.promptText, input: input, cursorOffset: cursor)
         }
         stickToBottom = true
+        hideCopyMenu()
     }
 
     // MARK: - Selection and input editing
@@ -481,6 +947,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         setSelection(NSRange(location: inputStart + clampedCursor, length: 0))
         isMutatingText = false
         textView.typingAttributes = inputAttributes
+        syncCopyMenu()
+        scheduleSelectionSettleIfNeeded()
         scrollCursorIntoViewIfNeeded()
     }
 
@@ -508,6 +976,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         lastCursorOffset = target
         setSelection(NSRange(location: inputStart + target, length: 0))
         textView.typingAttributes = inputAttributes
+        syncCopyMenu()
         scrollCursorIntoViewIfNeeded()
     }
 
@@ -635,11 +1104,24 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = false
     }
 
-    // MARK: - Text selection and taps
+    // MARK: - Text selection, copy menu, and taps
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard gestureRecognizer.view === textView else { return true }
-        return !pointIsOnText(touch.location(in: textView))
+        let point = touch.location(in: textView)
+        if pointIsOnText(point) { return false }
+        if hasActiveSelection && pointIsNearSelection(point) { return false }
+        return true
+    }
+
+    private func pointIsNearSelection(_ point: CGPoint) -> Bool {
+        guard let selectedRange = textView.selectedTextRange else { return false }
+        for selectionRect in textView.selectionRects(for: selectedRange) where !selectionRect.rect.isNull && !selectionRect.rect.isInfinite {
+            if selectionRect.rect.insetBy(dx: -28, dy: -28).contains(point) {
+                return true
+            }
+        }
+        return false
     }
 
     func gestureRecognizer(
@@ -653,19 +1135,289 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         guard gesture.state == .ended, !tailDetached else { return }
         let point = gesture.location(in: textView)
         guard !pointIsOnText(point) else { return }
+        if reverseSearchActive {
+            cancelReverseSearch()
+        }
         moveCursorToInputLine()
     }
 
     private func pointIsOnText(_ point: CGPoint) -> Bool {
+        guard textView.bounds.contains(point) else { return false }
+        let containerPoint = CGPoint(
+            x: point.x - textView.textContainerInset.left,
+            y: point.y - textView.textContainerInset.top
+        )
+        let used = textView.layoutManager.usedRect(for: textView.textContainer)
+        guard !used.isEmpty, used.insetBy(dx: -4, dy: -4).contains(containerPoint) else {
+            return false
+        }
         // Use UIKit's hit test directly; glyph rectangles can miss taps near character edges.
-        textView.characterRange(at: point) != nil
+        return textView.characterRange(at: point) != nil
     }
 
     private func moveCursorToInputLine() {
+        cancelSelectionSettle()
         let length = inputLength()
         let offset = max(0, min(lastCursorOffset, length))
         setSelection(NSRange(location: inputStart + offset, length: 0))
         textView.typingAttributes = inputAttributes
+        flushDeferredUpdatesIfReady()
+        ensureFirstResponder()
+        scrollCursorIntoViewIfNeeded()
+        syncCopyMenu()
+    }
+
+    @objc private func copySelectionTapped() {
+        let range = textView.selectedRange
+        let storage = textView.textStorage
+        let location = max(0, min(range.location, storage.length))
+        let length = max(0, min(range.length, storage.length - location))
+        guard length > 0 else {
+            syncCopyMenu()
+            return
+        }
+        let selected = storage.attributedSubstring(
+            from: NSRange(location: location, length: length)
+        ).string
+        UIPasteboard.general.string = selected
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copyMenuView.flashCopied()
+        syncCopyMenu()
+    }
+
+    private func syncCopyMenu() {
+        let range = textView.selectedRange
+        guard range.length > 0, textView.selectedTextRange != nil else {
+            hideCopyMenu()
+            return
+        }
+        layoutCopyMenu(for: range)
+    }
+
+    private func hideCopyMenu() {
+        if !copyMenuView.isHidden {
+            copyMenuView.isHidden = true
+        }
+    }
+
+    private func layoutCopyMenu(for range: NSRange) {
+        let size = TerminalCopyMenuView.preferredSize
+        let visible = textView.convert(textView.bounds, to: view)
+        guard visible.width >= size.width + 8, visible.height >= size.height + 8 else {
+            hideCopyMenu()
+            return
+        }
+        let selectedRects = selectionRects(for: range)
+            .map { textView.convert($0, to: view) }
+            .filter { !$0.isNull && !$0.isInfinite && $0.width > 0.5 && $0.height > 0.5 }
+        let visibleRects = selectedRects.filter { $0.maxY > visible.minY && $0.minY < visible.maxY }
+        let margin: CGFloat = 8
+        var origin = CGPoint(x: visible.midX - size.width / 2, y: visible.minY + margin)
+        if let firstVisible = visibleRects.min(by: { $0.minY < $1.minY }),
+           let lastVisible = visibleRects.max(by: { $0.maxY < $1.maxY }) {
+            let aboveY = firstVisible.minY - size.height - margin
+            let belowY = lastVisible.maxY + bodyFont.lineHeight + margin
+            if aboveY >= visible.minY + 4 {
+                origin = CGPoint(x: firstVisible.midX - size.width / 2, y: aboveY)
+            } else if belowY + size.height <= visible.maxY - 4 {
+                origin = CGPoint(x: lastVisible.midX - size.width / 2, y: belowY)
+            } else {
+                origin = CGPoint(x: visible.maxX - size.width - margin, y: visible.minY + margin)
+            }
+        } else if let first = selectedRects.min(by: { $0.minY < $1.minY }), first.maxY <= visible.minY {
+            origin = CGPoint(x: visible.midX - size.width / 2, y: visible.minY + margin)
+        } else {
+            origin = CGPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - margin)
+        }
+        let safe = view.safeAreaLayoutGuide.layoutFrame
+        let minX = max(visible.minX, safe.minX) + margin
+        let maxX = min(visible.maxX, safe.maxX) - size.width - margin
+        if minX <= maxX {
+            origin.x = max(minX, min(origin.x, maxX))
+        } else {
+            origin.x = max(visible.minX + margin, min(origin.x, visible.maxX - size.width - margin))
+        }
+        origin.y = max(visible.minY + 4, min(origin.y, visible.maxY - size.height - 4))
+        let frame = CGRect(origin: origin, size: size)
+        if copyMenuView.frame != frame {
+            copyMenuView.frame = frame
+        }
+        if copyMenuView.isHidden {
+            copyMenuView.isHidden = false
+        }
+    }
+
+    private func selectionRects(for range: NSRange) -> [CGRect] {
+        guard range.length > 0, let selectedRange = textView.selectedTextRange else { return [] }
+        return textView.selectionRects(for: selectedRange)
+            .map { $0.rect }
+            .filter { !$0.isNull && !$0.isInfinite && $0.width > 0.5 && $0.height > 0.5 }
+    }
+
+    private func cancelSelectionSettle() {
+        selectionSettleWorkItem?.cancel()
+        selectionSettleWorkItem = nil
+    }
+
+    private func scheduleSelectionSettleIfNeeded() {
+        guard !queuedOutput.isEmpty || pendingTailRefresh else { return }
+        cancelSelectionSettle()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.selectionSettleWorkItem = nil
+            self.flushDeferredUpdatesIfReady()
+        }
+        selectionSettleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func collapseSelectionForAction() {
+        if hasActiveSelection {
+            cancelSelectionSettle()
+            let offset = max(0, min(lastCursorOffset, inputLength()))
+            setSelection(NSRange(location: inputStart + offset, length: 0))
+        }
+        flushDeferredUpdatesIfReady()
+    }
+
+    private func flushDeferredUpdatesIfReady() {
+        guard !hasActiveSelection else { return }
+        cancelSelectionSettle()
+        if !queuedOutput.isEmpty {
+            let items = queuedOutput
+            queuedOutput.removeAll(keepingCapacity: true)
+            queuedOutputChars = 0
+            for item in items {
+                appendOutputNow(item.text, style: item.style)
+            }
+        }
+        if pendingTailRefresh {
+            pendingTailRefresh = false
+            refreshPrompt()
+        }
+        if pendingAnsiReset {
+            pendingAnsiReset = false
+            ansiRenderer.reset()
+        }
+        syncCopyMenu()
+    }
+
+    private func trimQueuedOutput() {
+        let limit = maxOutputChars
+        while queuedOutputChars > limit && queuedOutput.count > 1 {
+            let removed = queuedOutput.removeFirst()
+            queuedOutputChars -= removed.text.utf16.count
+        }
+    }
+
+    // MARK: - Reverse history search
+
+    private func reverseSearchDisplayInput() -> String {
+        if let index = reverseSearchMatchIndex, commandHistory.indices.contains(index) {
+            return commandHistory[index]
+        }
+        return reverseSearchSavedInput
+    }
+
+    @discardableResult
+    private func updateReverseSearchMatchIndex() -> Bool {
+        if commandHistory.isEmpty {
+            reverseSearchMatchIndex = nil
+            return false
+        }
+        if reverseSearchQuery.isEmpty {
+            reverseSearchMatchIndex = commandHistory.count - 1
+            return true
+        }
+        for index in commandHistory.indices.reversed() {
+            if commandHistory[index].contains(reverseSearchQuery) {
+                reverseSearchMatchIndex = index
+                return true
+            }
+        }
+        reverseSearchMatchIndex = nil
+        return false
+    }
+
+    private func reverseSearchPromptText() -> String {
+        let label = reverseSearchMatchIndex != nil ? "(reverse-i-search)" : "(failed reverse-i-search)"
+        return "\(label)'\(reverseSearchQuery)': "
+    }
+
+    private func renderReverseSearchDisplay() {
+        guard reverseSearchActive else { return }
+        let displayed = reverseSearchDisplayInput()
+        renderTail(
+            prompt: reverseSearchPromptText(),
+            input: displayed,
+            cursorOffset: displayed.utf16.count
+        )
+        textView.typingAttributes = inputAttributes
+        scrollCursorIntoViewIfNeeded()
+        syncCopyMenu()
+    }
+
+    private func enterReverseSearch() {
+        if reverseSearchActive {
+            reverseSearchCycleOlder()
+            return
+        }
+        let savedInput = currentInputText()
+        let savedCursor: Int
+        if !hasActiveSelection, textView.selectedRange.location >= inputStart {
+            savedCursor = currentCursorOffset()
+        } else {
+            savedCursor = max(0, min(lastCursorOffset, inputLength()))
+        }
+        collapseSelectionForAction()
+        reverseSearchActive = true
+        reverseSearchQuery = ""
+        reverseSearchSavedInput = savedInput
+        reverseSearchSavedCursor = savedCursor
+        reverseSearchMatchIndex = nil
+        updateReverseSearchMatchIndex()
+        renderReverseSearchDisplay()
+    }
+
+    private func cancelReverseSearch() {
+        guard reverseSearchActive else { return }
+        let savedInput = reverseSearchSavedInput
+        let savedCursor = reverseSearchSavedCursor
+        reverseSearchActive = false
+        reverseSearchQuery = ""
+        reverseSearchSavedInput = ""
+        reverseSearchSavedCursor = 0
+        reverseSearchMatchIndex = nil
+        renderTail(prompt: model.promptText, input: savedInput, cursorOffset: savedCursor)
+        textView.typingAttributes = inputAttributes
+        scrollCursorIntoViewIfNeeded()
+        syncCopyMenu()
+    }
+
+    private func acceptReverseSearchForSend() {
+        guard reverseSearchActive else { return }
+        let line = reverseSearchDisplayInput()
+        reverseSearchActive = false
+        reverseSearchQuery = ""
+        reverseSearchSavedInput = ""
+        reverseSearchSavedCursor = 0
+        reverseSearchMatchIndex = nil
+        renderTail(prompt: model.promptText, input: line, cursorOffset: line.utf16.count)
+        textView.typingAttributes = inputAttributes
+    }
+
+    private func reverseSearchCycleOlder() {
+        guard reverseSearchActive, !commandHistory.isEmpty else { return }
+        let start = (reverseSearchMatchIndex ?? commandHistory.count) - 1
+        if start >= 0 {
+            for index in stride(from: start, through: 0, by: -1) {
+                if reverseSearchQuery.isEmpty || commandHistory[index].contains(reverseSearchQuery) {
+                    reverseSearchMatchIndex = index
+                    break
+                }
+            }
+        }
+        renderReverseSearchDisplay()
     }
 
     // MARK: - History
@@ -733,6 +1485,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func send() {
         clearCtrlPending()
         guard textView.markedTextRange == nil else { return }
+        if reverseSearchActive {
+            acceptReverseSearchForSend()
+        }
+        collapseSelectionForAction()
         let line = currentInputText()
         resetHistoryPosition()
         if line.contains("\u{3}") {
@@ -751,6 +1507,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func interruptPressed() {
         clearCtrlPending()
+        if reverseSearchActive {
+            cancelReverseSearch()
+            ensureFirstResponder()
+            return
+        }
+        collapseSelectionForAction()
         resetHistoryPosition()
         stickToBottom = true
         detachTailForAction()
@@ -777,6 +1539,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func escTapped() {
         clearCtrlPending()
+        if reverseSearchActive {
+            cancelReverseSearch()
+            ensureFirstResponder()
+            return
+        }
         if model.isProgramRunning {
             model.sendEscape()
         } else {
@@ -787,30 +1554,35 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func leftTapped() {
         clearCtrlPending()
+        if reverseSearchActive { cancelReverseSearch() }
         moveInputCursor(by: -1)
         ensureFirstResponder()
     }
 
     @objc private func rightTapped() {
         clearCtrlPending()
+        if reverseSearchActive { cancelReverseSearch() }
         moveInputCursor(by: 1)
         ensureFirstResponder()
     }
 
     @objc private func historyUpTapped() {
         clearCtrlPending()
+        if reverseSearchActive { cancelReverseSearch() }
         historyUp()
         ensureFirstResponder()
     }
 
     @objc private func historyDownTapped() {
         clearCtrlPending()
+        if reverseSearchActive { cancelReverseSearch() }
         historyDown()
         ensureFirstResponder()
     }
 
     @objc private func pasteTapped() {
         clearCtrlPending()
+        if reverseSearchActive { cancelReverseSearch() }
         guard let raw = UIPasteboard.general.string, !raw.isEmpty else {
             ensureFirstResponder()
             return
@@ -829,6 +1601,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // MARK: - Control shortcuts
 
     private func handleControlCharacter(_ scalar: UnicodeScalar) -> Bool {
+        if reverseSearchActive {
+            switch scalar {
+            case "c", "C":
+                cancelReverseSearch()
+            case "r", "R":
+                reverseSearchCycleOlder()
+            default:
+                break
+            }
+            return true
+        }
         switch scalar {
         case "a", "A":
             moveInputCursor(to: 0)
@@ -860,6 +1643,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         case "k", "K":
             controlDeleteToEnd()
             return true
+        case "y", "Y":
+            controlPasteCut()
+            return true
+        case "r", "R":
+            enterReverseSearch()
+            return true
         case "p", "P":
             historyUp()
             return true
@@ -890,8 +1679,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     @objc private func ctrlLPressed() { runControlShortcut("l") }
     @objc private func ctrlNPressed() { runControlShortcut("n") }
     @objc private func ctrlPPressed() { runControlShortcut("p") }
+    @objc private func ctrlRPressed() { runControlShortcut("r") }
     @objc private func ctrlUPressed() { runControlShortcut("u") }
     @objc private func ctrlWPressed() { runControlShortcut("w") }
+    @objc private func ctrlYPressed() { runControlShortcut("y") }
 
     private func controlDeleteForward() {
         let length = inputLength()
@@ -930,23 +1721,46 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
             index = range.location
         }
-        deleteInput(range: NSRange(location: index, length: cursor - index), cursor: index)
+        let range = NSRange(location: index, length: cursor - index)
+        if range.length > 0 {
+            cutBuffer = ns.substring(with: range)
+        }
+        deleteInput(range: range, cursor: index)
     }
 
     private func controlDeleteToStart() {
         let cursor = currentCursorOffset()
         guard cursor > 0 else { return }
-        deleteInput(range: NSRange(location: 0, length: cursor), cursor: 0)
+        let ns = currentInputText() as NSString
+        let range = NSRange(location: 0, length: cursor)
+        cutBuffer = ns.substring(with: range)
+        deleteInput(range: range, cursor: 0)
     }
 
     private func controlDeleteToEnd() {
         let length = inputLength()
         let cursor = currentCursorOffset()
         guard cursor < length else { return }
-        deleteInput(range: NSRange(location: cursor, length: length - cursor), cursor: cursor)
+        let ns = currentInputText() as NSString
+        let range = NSRange(location: cursor, length: length - cursor)
+        cutBuffer = ns.substring(with: range)
+        deleteInput(range: range, cursor: cursor)
+    }
+
+    private func controlPasteCut() {
+        guard !cutBuffer.isEmpty else { return }
+        let range = inputSelectionAbsRange()
+        insertInputReplacing(absRange: range, rawText: cutBuffer, showLimitMessage: true)
     }
 
     private func controlClearScreen() {
+        cancelSelectionSettle()
+        queuedOutput.removeAll(keepingCapacity: false)
+        queuedOutputChars = 0
+        pendingTailRefresh = false
+        pendingAnsiReset = false
+        ansiRenderer.reset()
+        hideCopyMenu()
         let input = currentInputText()
         let cursor = currentCursorOffset()
         isMutatingText = true
@@ -973,8 +1787,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ("l", #selector(ctrlLPressed), "Clear screen"),
             ("n", #selector(ctrlNPressed), "Next history"),
             ("p", #selector(ctrlPPressed), "Previous history"),
+            ("r", #selector(ctrlRPressed), "Reverse history search"),
             ("u", #selector(ctrlUPressed), "Delete to start of line"),
             ("w", #selector(ctrlWPressed), "Delete word before cursor"),
+            ("y", #selector(ctrlYPressed), "Paste cut text"),
         ]
         var commands: [UIKeyCommand] = []
         for (key, action, title) in controlKeys {
@@ -1010,6 +1826,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     @objc private func tabTapped() {
         clearCtrlPending()
         guard textView.markedTextRange == nil else { return }
+        if reverseSearchActive {
+            cancelReverseSearch()
+            ensureFirstResponder()
+            return
+        }
         let length = inputLength()
         let selection = textView.selectedRange
         guard selection.length == 0, selection.location == inputStart + length else {
@@ -1163,6 +1984,40 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if textView.markedTextRange != nil {
             return true
         }
+        if reverseSearchActive {
+            if ctrlPending, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
+               scalar != "\n", scalar != "\r", scalar != "\t" {
+                clearCtrlPending()
+                _ = handleControlCharacter(scalar)
+                ensureFirstResponder()
+                return false
+            }
+            if ctrlPending {
+                clearCtrlPending()
+            }
+            if text == "\n" || text == "\r" {
+                send()
+                return false
+            }
+            if text == "\t" {
+                return false
+            }
+            if text.isEmpty {
+                if !reverseSearchQuery.isEmpty {
+                    reverseSearchQuery.removeLast()
+                    updateReverseSearchMatchIndex()
+                }
+                renderReverseSearchDisplay()
+                return false
+            }
+            let cleaned = cleanedInputText(text)
+            if !cleaned.isEmpty {
+                reverseSearchQuery += cleaned
+                updateReverseSearchMatchIndex()
+            }
+            renderReverseSearchDisplay()
+            return false
+        }
         if text == "\n" {
             send()
             return false
@@ -1231,8 +2086,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return true
     }
 
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        guard textView === self.textView else { return }
+        suppressKeyboardExtras()
+        syncCopyMenu()
+    }
+
     func textViewDidChange(_ textView: UITextView) {
         guard textView === self.textView, !isMutatingText else { return }
+        suppressKeyboardExtras()
         if let range = pendingStyleRange {
             pendingStyleRange = nil
             applyInputAttributes(to: range)
@@ -1249,24 +2111,76 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 scrollCursorIntoViewIfNeeded()
             }
         }
+        syncCopyMenu()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
         guard textView === self.textView, !isMutatingText, !tailDetached else { return }
         let selection = textView.selectedRange
-        if selection.length > 0 || selection.location < inputStart {
+        let hadSelection = lastSelectionLength > 0
+        let hasSelection = selection.length > 0
+        lastSelectionLength = selection.length
+        if hasSelection || selection.location < inputStart {
             stickToBottom = false
         } else if selection.location <= inputStart + inputLength() {
             lastCursorOffset = selection.location - inputStart
             textView.typingAttributes = inputAttributes
         }
+        if hadSelection != hasSelection {
+            suppressKeyboardExtras()
+        }
+        if hasSelection {
+            cancelSelectionSettle()
+            syncCopyMenu()
+        } else {
+            syncCopyMenu()
+            scheduleSelectionSettleIfNeeded()
+        }
+    }
+
+    func textView(
+        _ textView: UITextView,
+        editMenuForTextIn range: NSRange,
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        guard textView === self.textView else { return nil }
+        // The terminal shows its own persistent Copy button instead of a menu
+        // that disappears when the selection scrolls off screen.
+        return UIMenu(children: [])
+    }
+
+    @available(iOS 26.0, *)
+    func textView(
+        _ textView: UITextView,
+        editMenuForTextInRanges ranges: [NSValue],
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        guard textView === self.textView else { return nil }
+        return UIMenu(children: [])
     }
 
     // MARK: - Output
 
     private func appendOutput(_ text: String, style: TerminalOutputStyle) {
         guard !text.isEmpty else { return }
+        if hasActiveSelection {
+            queuedOutput.append((text: text, style: style))
+            queuedOutputChars += text.utf16.count
+            if queuedOutputChars > maxOutputChars {
+                trimQueuedOutput()
+            }
+            return
+        }
+        appendOutputNow(text, style: style)
+    }
+
+    private func appendOutputNow(_ text: String, style: TerminalOutputStyle) {
+        guard !text.isEmpty else { return }
+        if style != .normal {
+            ansiRenderer.reset()
+        }
         let attributed = attributedOutput(text, style: style)
+        guard attributed.length > 0 else { return }
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
         let wasAtBottom = stickToBottom
@@ -1303,6 +2217,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         isMutatingText = false
         trimOutputIfNeeded()
+        syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
@@ -1384,6 +2299,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         guard scrollView === textView else { return }
         if scrollView.isDragging || scrollView.isDecelerating {
             stickToBottom = !hasActiveSelection && isNearBottom()
+        }
+        if hasActiveSelection {
+            syncCopyMenu()
         }
     }
 
