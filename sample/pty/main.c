@@ -281,6 +281,13 @@ int main(void) {
         fail("vim saw stdio as non-terminals");
     }
     if (!WIFEXITED(childStatus) || WEXITSTATUS(childStatus) != 0) {
+        if (WIFEXITED(childStatus)) {
+            fprintf(stderr, "vim=%s output=%zu exited with code %d\n", vimPath, outputLength, WEXITSTATUS(childStatus));
+        } else if (WIFSIGNALED(childStatus)) {
+            fprintf(stderr, "vim=%s output=%zu killed by signal %d\n", vimPath, outputLength, WTERMSIG(childStatus));
+        } else {
+            fprintf(stderr, "vim=%s output=%zu status=%d\n", vimPath, outputLength, childStatus);
+        }
         fprintf(stderr, "vim output:\n%s\n", output);
         fail("vim did not exit cleanly");
     }
