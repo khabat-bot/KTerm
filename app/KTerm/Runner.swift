@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+enum TerminalOutputStyle {
+    case normal
+    case error
+    case promptEcho
+}
+
 // csops is a libsystem kernel call. It is not in the public headers.
 // CS_OPS_STATUS = 0
 @_silgen_name("csops")
@@ -301,7 +307,7 @@ private func sleepWhileNotStopped(seconds: Double, stop: StopFlag) {
 }
 
 final class ConsoleModel {
-    var onAppend: ((String) -> Void)?
+    var onAppend: ((String, TerminalOutputStyle) -> Void)?
     var onClear: (() -> Void)?
     var onRunningChange: ((Bool) -> Void)?
     var onPromptChange: (() -> Void)?
@@ -325,9 +331,9 @@ final class ConsoleModel {
     private var lookupActive = false
 
     var promptText: String {
-        if ccStop != nil { return "cc>" }
-        if pingStop != nil { return "ping>" }
-        return isRunning ? ">" : shell.folderName + " $"
+        if ccStop != nil { return "cc> " }
+        if pingStop != nil { return "ping> " }
+        return isRunning ? "> " : "user@kterm:\(shell.folderName)$ "
     }
 
     var placeholderText: String {
@@ -377,12 +383,12 @@ final class ConsoleModel {
                 emitLine("[stdin closed]")
                 return
             }
-            emitLine("> " + rawLine)
+            emitLine(promptText + rawLine, style: .promptEcho)
             current.writeStdin(rawLine + "\n")
             return
         }
 
-        emitLine(promptText + " " + rawLine)
+        emitLine(promptText + rawLine, style: .promptEcho)
         let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -390,15 +396,15 @@ final class ConsoleModel {
         do {
             tokens = try Shell.tokenize(trimmed)
         } catch let error as ShellError {
-            emitLine(error.message)
+            emitErrorLine(error.message)
             return
         } catch {
-            emitLine("Could not read the command.")
+            emitErrorLine("Could not read the command.")
             return
         }
         guard let firstToken = tokens.first else { return }
         guard case .word(let commandWord) = firstToken else {
-            emitLine("Missing command. Type help for the command list.")
+            emitErrorLine("Missing command. Type help for the command list.")
             return
         }
         let command = commandWord.lowercased()
@@ -424,7 +430,8 @@ final class ConsoleModel {
         case "nslookup", "host":
             lookupCommand(name: command, tokens: rest)
         default:
-            emit(shell.runBuiltin(command: command, tokens: rest))
+            let result = shell.runBuiltinResult(command: command, tokens: rest)
+            emit(result.output, style: result.isError ? .error : .normal)
         }
     }
 
@@ -433,6 +440,11 @@ final class ConsoleModel {
     func sendEscape() {
         guard isProgramRunning, let current = session else { return }
         current.writeStdin("\u{1b}")
+    }
+
+    func sendControlByte(_ byte: UInt8) {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin(String(decoding: [byte], as: UTF8.self))
     }
 
     func showSystemLine(_ text: String) {
@@ -641,12 +653,12 @@ final class ConsoleModel {
             case .word(let word):
                 names.append(word)
             case .redirect(_):
-                emitLine("run: redirect (>) is not supported here.")
+                emitErrorLine("run: redirect (>) is not supported here.")
                 return
             }
         }
         if names.count != 1 || names[0].isEmpty {
-            emitLine("Usage: run <name>   (for example: run hello.dylib)")
+            emitErrorLine("Usage: run <name>   (for example: run hello.dylib)")
             return
         }
         startRun(name: names[0])
@@ -843,12 +855,12 @@ final class ConsoleModel {
             case .word(let word):
                 words.append(word)
             case .redirect(_):
-                emitLine("ping: redirect (>) is not supported here.")
+                emitErrorLine("ping: redirect (>) is not supported here.")
                 return
             }
         }
         if words.isEmpty || words.count > 2 {
-            emitLine("Usage: ping <host> [port]   (port defaults to 443)")
+            emitErrorLine("Usage: ping <host> [port]   (port defaults to 443)")
             emitLine("This sends TCP connections, not ICMP.")
             return
         }
@@ -856,7 +868,7 @@ final class ConsoleModel {
         var port = 443
         if words.count == 2 {
             guard let parsed = Int(words[1]), parsed >= 1, parsed <= 65535 else {
-                emitLine("ping: bad port: \(words[1]). Use a number from 1 to 65535.")
+                emitErrorLine("ping: bad port: \(words[1]). Use a number from 1 to 65535.")
                 return
             }
             port = parsed
@@ -887,7 +899,7 @@ final class ConsoleModel {
         var result: UnsafeMutablePointer<addrinfo>?
         let status = getaddrinfo(host, String(port), &hints, &result)
         guard status == 0, let addresses = result else {
-            emitLine("ping: cannot resolve \(host): \(gaiErrorText(status))")
+            emitErrorLine("ping: cannot resolve \(host): \(gaiErrorText(status))")
             finishPing(stop: stop)
             return
         }
@@ -956,12 +968,12 @@ final class ConsoleModel {
             case .word(let word):
                 words.append(word)
             case .redirect(_):
-                emitLine("\(name): redirect (>) is not supported here.")
+                emitErrorLine("\(name): redirect (>) is not supported here.")
                 return
             }
         }
         guard words.count == 1, !words[0].isEmpty else {
-            emitLine("Usage: \(name) <host>")
+            emitErrorLine("Usage: \(name) <host>")
             return
         }
         let host = words[0]
@@ -972,18 +984,21 @@ final class ConsoleModel {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let lookup = resolveHostAddresses(host)
             var output = ""
+            let style: TerminalOutputStyle
             if let error = lookup.error {
                 output = "\(name): cannot resolve \(host): \(error)\n"
+                style = .error
             } else {
                 output = "Name: \(host)\n"
                 for address in lookup.addresses {
                     output += "Address: \(address)\n"
                 }
+                style = .normal
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, generation == self.lookupGeneration else { return }
                 self.lookupActive = false
-                self.emit(output)
+                self.emit(output, style: style)
             }
         }
     }
@@ -1399,18 +1414,22 @@ final class ConsoleModel {
 
     // MARK: - Output
 
-    private func emit(_ text: String) {
+    private func emit(_ text: String, style: TerminalOutputStyle = .normal) {
         if Thread.isMainThread {
-            onAppend?(text)
+            onAppend?(text, style)
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.onAppend?(text)
+                self?.onAppend?(text, style)
             }
         }
     }
 
-    private func emitLine(_ text: String) {
-        emit(text + "\n")
+    private func emitLine(_ text: String, style: TerminalOutputStyle = .normal) {
+        emit(text + "\n", style: style)
+    }
+
+    private func emitErrorLine(_ text: String) {
+        emit(text + "\n", style: .error)
     }
 
     // Background threads can call this; it hops to the main thread.

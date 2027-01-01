@@ -29,6 +29,11 @@ final class Shell {
         }
     }
 
+    struct LineResult {
+        var output: String
+        var isError: Bool
+    }
+
     private static let shellCommands: Set<String> = [
         "pwd", "cd", "ls", "cat", "echo", "mkdir", "touch", "cp", "mv", "rm",
         "head", "tail", "wc", "grep", "find", "du", "df", "date", "uname",
@@ -419,7 +424,8 @@ final class Shell {
     // MARK: - Pipeline and redirect runner
 
     // Run one tokenized command line. Handles `|`, `>` and `>>` between built-ins.
-    func runLine(tokens: [Token]) -> String {
+    // The result says whether the text is an error so the screen can show it in red.
+    func runLineResult(tokens: [Token]) -> LineResult {
         var stages: [[Token]] = [[]]
         for token in tokens {
             if Shell.isPipeToken(token) {
@@ -429,7 +435,7 @@ final class Shell {
             }
         }
         if stages.count > 1 && stages.contains(where: { $0.isEmpty }) {
-            return "pipe: missing command before or after |\n"
+            return LineResult(output: "pipe: missing command before or after |\n", isError: true)
         }
 
         var input = ""
@@ -438,50 +444,58 @@ final class Shell {
             let isLast = index == stages.count - 1
             let split = parseStage(stageTokens)
             if let error = split.error {
-                return error + "\n"
+                return LineResult(output: error + "\n", isError: true)
             }
             guard let commandWord = split.words.first else {
-                return "Missing command. Type help for the command list.\n"
+                return LineResult(output: "Missing command. Type help for the command list.\n", isError: true)
             }
             let command = commandWord.lowercased()
             let args = Array(split.words.dropFirst())
 
             if split.redirect != nil && !isLast {
-                return "pipe: put > or >> at the end of the line (last command only).\n"
+                return LineResult(output: "pipe: put > or >> at the end of the line (last command only).\n", isError: true)
             }
             if Shell.appCommands.contains(command) {
-                return "\(command): pipes work only between KTerm built-ins.\n"
+                return LineResult(output: "\(command): pipes work only between KTerm built-ins.\n", isError: true)
             }
             if !Shell.shellCommands.contains(command) {
-                return "Unknown command: \(command). Type help for the command list.\n"
+                return LineResult(output: "Unknown command: \(command). Type help for the command list.\n", isError: true)
             }
 
             let result = execute(command: command, args: args, stdin: input)
             if !result.error.isEmpty {
-                return result.error
+                return LineResult(output: result.error, isError: true)
             }
 
             if isLast {
                 if let redirect = split.redirect {
                     guard let url = resolve(redirect.target) else {
-                        return "\(command): path is outside Documents: \(redirect.target)\n"
+                        return LineResult(output: "\(command): path is outside Documents: \(redirect.target)\n", isError: true)
                     }
                     if let error = writeText(result.output, to: url, append: redirect.append) {
-                        return "\(command): \(error)\n"
+                        return LineResult(output: "\(command): \(error)\n", isError: true)
                     }
-                    return ""
+                    return LineResult(output: "", isError: false)
                 }
                 finalOutput = result.output
             } else {
                 input = result.output
             }
         }
-        return finalOutput
+        return LineResult(output: finalOutput, isError: false)
+    }
+
+    func runLine(tokens: [Token]) -> String {
+        return runLineResult(tokens: tokens).output
     }
 
     // Kept for callers that already have a command word and its tokens.
     func runBuiltin(command: String, tokens: [Token]) -> String {
-        return runLine(tokens: [.word(command)] + tokens)
+        return runBuiltinResult(command: command, tokens: tokens).output
+    }
+
+    func runBuiltinResult(command: String, tokens: [Token]) -> LineResult {
+        return runLineResult(tokens: [.word(command)] + tokens)
     }
 
     private struct StageSplit {

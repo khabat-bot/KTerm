@@ -6,7 +6,8 @@ The app loads a dylib from its Documents folder with `dlopen`, finds the entry s
 
 ## What works now (v0.2.0)
 
-- Full-screen dark console with monospaced text, scrolling output, and an input line above the keyboard.
+- Full-screen terminal surface with an inline prompt and input line, colored prompt, high-contrast 17 pt monospace text, red errors, a dark keyboard, and an extra-keys row (Ctrl, Esc, arrows, Tab, Paste) above the keyboard.
+- Sticky Ctrl supports Ctrl-C, Ctrl-D, Ctrl-L, Ctrl-A/E/B/F, Ctrl-W/U/K, and Ctrl-P/N from the button row or a hardware keyboard.
 - Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cert`.
 - `run hello.dylib` prepares `Documents/hello.dylib`, loads it with `dlopen`, calls `int kterm_main(int argc, char **argv)`, streams stdout and stderr, feeds typed lines to stdin, and prints the exit code.
 - Type `:eof` while a program runs to close its stdin.

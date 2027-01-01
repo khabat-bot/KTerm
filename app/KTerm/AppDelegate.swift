@@ -12,6 +12,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         let window = UIWindow(frame: UIScreen.main.bounds)
         window.backgroundColor = .black
+        window.overrideUserInterfaceStyle = .dark
         window.rootViewController = TerminalViewController()
         window.makeKeyAndVisible()
         self.window = window
