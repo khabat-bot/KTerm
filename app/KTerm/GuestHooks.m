@@ -153,6 +153,10 @@ static NSString *gGuestContainerPath = nil;
 static NSBundle *gHostBundle = nil;
 static IMP gOriginalMainBundleIMP = NULL;
 static BOOL gBundleHookActive = NO;
+// Keep closed guest objects alive for the life of the process. Dropping the
+// last reference to a guest app's windows or delegate can run guest teardown
+// code; an exception or crash there would take KTerm down with it.
+static NSMutableArray *gRetiredGuestObjects = nil;
 
 static void **gCFBundleMainSlot = NULL;
 static void *gOldCFBundleMain = NULL;
@@ -797,10 +801,6 @@ static id<UIWindowSceneDelegate> gGuestSceneDelegate = nil;
 static UIWindowScene *gGuestWindowScene = nil;
 static UISceneConnectionOptions *gStoredConnectionOptions = nil;
 static BOOL gGuestUIActive = NO;
-// Keep closed guest objects alive for the life of the process. Dropping the
-// last reference to a guest app's windows or delegate can run guest teardown
-// code; an exception or crash there would take KTerm down with it.
-static NSMutableArray *gRetiredGuestObjects = nil;
 
 void kterm_guest_store_scene_options(const void *options) {
     gStoredConnectionOptions = options ? (__bridge UISceneConnectionOptions *)options : nil;
