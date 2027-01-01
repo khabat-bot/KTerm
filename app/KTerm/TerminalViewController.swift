@@ -659,12 +659,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func moveCursorToInputLine() {
-        stickToBottom = true
         let length = inputLength()
         let offset = max(0, min(lastCursorOffset, length))
         setSelection(NSRange(location: inputStart + offset, length: 0))
         textView.typingAttributes = inputAttributes
-        scrollToBottom(animated: false)
     }
 
     // MARK: - History
@@ -1253,11 +1251,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     func textViewDidChangeSelection(_ textView: UITextView) {
         guard textView === self.textView, !isMutatingText, !tailDetached else { return }
         let selection = textView.selectedRange
-        if selection.length == 0 {
-            if selection.location >= inputStart && selection.location <= inputStart + inputLength() {
-                lastCursorOffset = selection.location - inputStart
-                textView.typingAttributes = inputAttributes
-            }
+        if selection.length > 0 || selection.location < inputStart {
+            stickToBottom = false
+        } else if selection.location <= inputStart + inputLength() {
+            lastCursorOffset = selection.location - inputStart
+            textView.typingAttributes = inputAttributes
         }
     }
 
@@ -1352,7 +1350,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func isNearBottom() -> Bool {
-        textView.contentOffset.y >= maxContentOffsetY() - 40
+        textView.contentOffset.y >= maxContentOffsetY() - 8
     }
 
     private func scrollToBottom(animated: Bool) {
@@ -1374,11 +1372,27 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.scrollRangeToVisible(NSRange(location: location, length: 0))
     }
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        // Only react to the user's own scrolling.
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard scrollView === textView else { return }
-        if scrollView.isTracking || scrollView.isDecelerating {
-            stickToBottom = isNearBottom()
+        stickToBottom = false
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === textView else { return }
+        if scrollView.isDragging || scrollView.isDecelerating {
+            stickToBottom = !hasActiveSelection && isNearBottom()
         }
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard scrollView === textView else { return }
+        if !decelerate {
+            stickToBottom = !hasActiveSelection && isNearBottom()
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard scrollView === textView else { return }
+        stickToBottom = !hasActiveSelection && isNearBottom()
     }
 }
