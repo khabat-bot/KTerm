@@ -664,6 +664,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ("→", #selector(rightTapped), "Cursor right"),
             ("Tab", #selector(tabTapped), "Tab complete"),
             ("Paste", #selector(pasteTapped), "Paste clipboard"),
+            ("Settings", #selector(settingsTapped), "Settings"),
         ]
         for (title, action, label) in keys {
             let button: TerminalKeyButton
@@ -672,7 +673,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             } else {
                 button = TerminalKeyButton(type: .custom)
             }
-            configureKeyButton(button, title: title, action: action, label: label)
+            let isSettings = title == "Settings"
+            configureKeyButton(button, title: isSettings ? "" : title, action: action, label: label)
+            if isSettings {
+                let symbolConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+                if let gear = UIImage(systemName: "gearshape.fill", withConfiguration: symbolConfig) {
+                    button.setImage(gear, for: .normal)
+                    button.tintColor = .white
+                } else {
+                    button.setTitle("Aa", for: .normal)
+                }
+            }
             stack.addArrangedSubview(button)
         }
 
