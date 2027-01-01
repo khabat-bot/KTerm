@@ -16,13 +16,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE_DIR="${CACHE_DIR:-$ROOT/.build-cache}"
 TCC_COMMIT="ec246b34fea6d0ff5851f954194a9cfa392067ce"
 TCC_URL="https://github.com/TinyCC/tinycc.git"
+TCC_PATCH_HASH="$(shasum -a 256 "$ROOT/scripts/tcc.patch" | cut -d' ' -f1)"
+TCC_MARKER="$TCC_COMMIT patch=$TCC_PATCH_HASH"
 TCC_ROOT="$CACHE_DIR/tcc"
 OUT="$TCC_ROOT/ios"
 HOST="$TCC_ROOT/host"
 WORK="$TCC_ROOT/work"
 SRC="$TCC_ROOT/src"
 
-if [ -f "$OUT/BUILD.txt" ] && [ "$(cat "$OUT/BUILD.txt")" = "$TCC_COMMIT" ] \
+if [ -f "$OUT/BUILD.txt" ] && [ "$(cat "$OUT/BUILD.txt")" = "$TCC_MARKER" ] \
    && [ -x "$OUT/tcc" ] && [ -x "$OUT/tcc-ios-target" ] \
    && [ -f "$OUT/libtcc.a" ] && [ -f "$OUT/libtcc1.a" ] \
    && [ -f "$OUT/libtcc-host.a" ] && [ -f "$OUT/include/libtcc.h" ] \
@@ -152,5 +154,5 @@ echo "==> Compiling macOS host libtcc.a for the CI API test"
   -o "$WORK/libtcc-host.o"
 ar rcs "$OUT/libtcc-host.a" "$WORK/libtcc-host.o"
 
-printf '%s\n' "$TCC_COMMIT" > "$OUT/BUILD.txt"
+printf '%s\n' "$TCC_MARKER" > "$OUT/BUILD.txt"
 echo "==> Built tinycc for arm64 iOS in $OUT"
