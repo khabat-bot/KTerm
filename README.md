@@ -1,6 +1,6 @@
 # KTerm
 
-KTerm is an iOS console app that runs arm64 iOS command line programs inside the app. It can run a prebuilt program file, a dylib, or a C file compiled on the phone with the built-in `cc`.
+KTerm is an iOS console app that runs arm64 iOS command line programs inside the app. It can run a prebuilt program file, a dylib, a C file compiled on the phone with the built-in `cc`, and a guest iPhone app from an `.ipa` file.
 
 Prebuilt programs are loaded the way LiveContainer loads apps: the app changes the Mach-O executable type to a dylib, shrinks `__PAGEZERO`, signs the copy, loads it with `dlopen`, and jumps to its `LC_MAIN` entry with `argc` and `argv`. The program needs no `kterm_main`. stdout and stderr stream live into the terminal (with ANSI colors), typed lines go to stdin, and Ctrl-C stops it.
 
@@ -9,6 +9,7 @@ Prebuilt programs are loaded the way LiveContainer loads apps: the app changes t
 - Full-screen terminal surface with an inline prompt and input line, colored prompt, high-contrast 17 pt monospace text, red errors, a dark keyboard, and an extra-keys row (Ctrl, Esc, arrows, Tab, Paste) above the keyboard.
 - Sticky Ctrl supports Ctrl-C, Ctrl-D, Ctrl-L, Ctrl-A/E/B/F, Ctrl-W/U/K, and Ctrl-P/N from the button row or a hardware keyboard.
 - Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`, `km`.
+- Guest `.ipa` launcher: `./game.ipa` runs an IPA in the current folder, and a bare `game` or `game.ipa` runs `Documents/Apps/game.ipa`. The guest runs inside KTerm's process with its own bundle resources and Info.plist, its own data container, on-device signing, and a full-screen UIKit lifecycle. The terminal hides while it runs and comes back when it closes.
 - Package manager `km`: `km update`, `km search <word>`, `km info <name>`, `km add <name>` (alias `install`), `km del <name>`, `km list`, and `km repo add <url>` / `km repo list`. The initial repository is `https://apt.owngoal.dev/`.
 - A bare name runs `Documents/bin/<name>` when that file exists. `./name` runs a file in the current folder. Arguments after the name go to the program, for example `fastfetch --logo none`. If nothing matches, KTerm prints `not found`.
 - Prebuilt arm64 iOS programs (Mach-O `MH_EXECUTE`) are patched to `MH_DYLIB`, loaded with `dlopen`, and entered at their `LC_MAIN` entry with `argc` and `argv`. They do not need `kterm_main`.
@@ -49,6 +50,25 @@ No paid developer account is needed. JIT is not needed to run dylibs.
 The same signing rule below applies to prebuilt programs: import your certificate with `cert import`, and KTerm signs the patched copy before loading it.
 
 To try the fastfetch test target, unpack `https://github.com/owngoal-dev/fastfetch/releases/download/v2.73.1-1/wiki.qaq.fastfetch_2.73.1-1_iphoneos-arm64.deb` on a computer and copy `var/jb/usr/bin/fastfetch` to `Documents/bin/fastfetch`. The `/var/jb` paths in the binary are only for its dpkg status file.
+
+## Run an app from an .ipa
+
+KTerm creates `Documents/Apps` on first launch. Copy a signed arm64 iOS `.ipa` there (Files app > **On My iPhone > KTerm > Apps**), or put one in the current folder.
+
+```text
+game.ipa
+./game.ipa
+```
+
+- `game` and `game.ipa` both run `Documents/Apps/game.ipa`.
+- `./game.ipa` runs the file in the current folder.
+- IPAs must be signed for the device. Import your Apple ID certificate with `cert import <file.p12> <password>` first; KTerm re-signs the guest app bundle with that certificate and its provisioning profile before launching.
+- App Store IPAs with FairPlay encryption cannot run this way. KTerm detects the encryption load command and tells you to use a decrypted IPA.
+- A small **Close** button is shown over the guest app; tapping it returns to KTerm. Pressing Home also closes the guest and returns to the terminal when KTerm comes back.
+- One guest app runs at a time. The guest uses a persistent data container under KTerm's Application Support folder.
+- The loader approach, bundle/Info.plist hooks, data container handling, and UIKit lifecycle technique come from [LiveContainer](https://github.com/LiveContainer/LiveContainer). The hard work on the loader is theirs.
+
+CI builds a small test guest app as the `KTerm-sample-guest-ipa` artifact (unzip it to get `SampleGuest.ipa`). Copy it to `Documents/Apps` and rename it to `game.ipa`, then type `game.ipa` or `./game.ipa` to try it.
 
 ## Install packages with km
 
@@ -184,10 +204,11 @@ The workflow in `.github/workflows/build.yml` runs on `macos-latest`. It:
 
 - builds OpenSSL and patched zsign for arm64 iOS, and caches them with `actions/cache`;
 - builds `KTerm.app` for arm64 iOS with the iPhoneOS SDK, signs the app bundle ad-hoc (no Apple ID), and packages it as `build/KTerm.ipa`;
-- tests the built-in shell, `cc` producing arm64 iOS executables with a plain `main`, the executable-to-dylib Mach-O patcher, and the `km` package manager including fastfetch extraction;
+- tests the built-in shell, `cc` producing arm64 iOS executables with a plain `main`, the executable-to-dylib Mach-O patcher, IPA archive extraction, and the `km` package manager including fastfetch extraction;
+- builds a small `SampleGuest.ipa` guest app and uploads it as an artifact;
 - builds `sample/hello.c` into `build/hello.dylib`;
 - caches the Swift module cache with `actions/cache`;
-- uploads two artifacts: `KTerm-unsigned-ipa` and `KTerm-sample-dylib`;
+- uploads three artifacts: `KTerm-unsigned-ipa`, `KTerm-sample-dylib`, and `KTerm-sample-guest-ipa`;
 - writes the sample dylib signing mode to the run summary.
 
 Sample dylib signing in CI:
@@ -199,7 +220,8 @@ The run summary shows which mode was used.
 
 ## Files
 
-- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, package manager (`Km.swift`, `KmDeb.swift`, `km_zstd.c`, `zstddeclib.c`), certificate import and signing, zsign shim, and a small C crash guard
+- `app/KTerm/` - app source: console UI, runner, Mach-O program patcher, ANSI output renderer, IPA launcher (`IpaArchive.swift`, `IpaLauncher.swift`, `GuestHooks.m`), package manager (`Km.swift`, `KmDeb.swift`, `km_zstd.c`, `zstddeclib.c`), certificate import and signing, zsign shim, and a small C crash guard
+- `app/KTerm/litehook.c` - symbol rebinding helper from [litehook](https://github.com/LiveContainer/litehook) (MIT)
 - `sample/hello.c`, `sample/build_sample.sh` - sample program and its build script
 - `scripts/build.sh` - builds the app and the unsigned IPA
 - `scripts/build_zsign.sh` - builds OpenSSL and patched zsign for arm64 iOS
@@ -208,9 +230,12 @@ The run summary shows which mode was used.
 
 ## Credits and licenses
 
+KTerm is licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0), because it uses code and techniques from LiveContainer (also AGPL-3.0). See [LICENSE](LICENSE).
+
+- [LiveContainer](https://github.com/LiveContainer/LiveContainer) is the reference for the loader: the hard work on loading guest apps, bundle/CFBundle hooks, data containers, and the UIKit lifecycle is theirs. Parts of `GuestHooks.m` and the loader approach are adapted from LiveContainer (AGPL-3.0).
+- [litehook](https://github.com/LiveContainer/litehook) (MIT, Lars Fröder) provides symbol rebinding used by the guest launcher.
 - [MacBridge](https://github.com/liaojinxuan666-eng/MacBridge) for the idea of loading compiled arm64 code on sideloaded iOS.
-- [LiveContainer](https://github.com/LiveContainer/LiveContainer) for the MH_EXECUTE-to-dylib and shrunk `__PAGEZERO` technique.
 - [zstd](https://github.com/facebook/zstd) (BSD/GPLv2) provides the bundled single-file decompressor for zstd-compressed `.deb` payloads.
-- [zsign](https://github.com/zhlynn/zsign) (MIT) signs dylibs on the phone.
+- [zsign](https://github.com/zhlynn/zsign) (MIT) signs dylibs and guest apps on the phone.
 - [OpenSSL](https://github.com/openssl/openssl) 3.5 (Apache-2.0) provides libcrypto for zsign.
 - The on-device signing flow and the zsign patch come from the [dlopentest research](https://github.com/paulstraw/slashplayed/tree/main/research/dlopentest).

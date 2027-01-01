@@ -63,6 +63,23 @@ echo "==> Compiling tcc shim"
   -c "$ROOT/app/KTerm/tcc_shim.c" \
   -o "$OBJ/tcc_shim.o"
 
+echo "==> Compiling guest app runtime hooks"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -fobjc-arc \
+  -O2 \
+  -I"$ROOT/app/KTerm" \
+  -c "$ROOT/app/KTerm/GuestHooks.m" \
+  -o "$OBJ/GuestHooks.o"
+"$CC" \
+  -target "$ARCH-apple-ios$MIN_IOS" \
+  -isysroot "$SDK" \
+  -O2 \
+  -I"$ROOT/app/KTerm" \
+  -c "$ROOT/app/KTerm/litehook.c" \
+  -o "$OBJ/litehook.o"
+
 echo "==> Compiling bundled zstd decoder"
 "$CC" \
   -target "$ARCH-apple-ios$MIN_IOS" \
@@ -93,6 +110,8 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/AnsiText.swift" \
   "$ROOT/app/KTerm/KmDeb.swift" \
   "$ROOT/app/KTerm/Km.swift" \
+  "$ROOT/app/KTerm/IpaArchive.swift" \
+  "$ROOT/app/KTerm/IpaLauncher.swift" \
   "$ROOT/app/KTerm/ZSigner.swift" \
   "$ROOT/app/KTerm/Tcc.swift" \
   "$ROOT/app/KTerm/Shell.swift" \
@@ -101,6 +120,8 @@ echo "==> Compiling Swift app"
   "$ROOT/app/KTerm/SettingsViewController.swift" \
   "$ROOT/app/KTerm/TerminalViewController.swift" \
   "$OBJ/crash_guard.o" \
+  "$OBJ/GuestHooks.o" \
+  "$OBJ/litehook.o" \
   "$OBJ/signer_shim.o" \
   "$OBJ/tcc_shim.o" \
   "$OBJ/zstddeclib.o" \

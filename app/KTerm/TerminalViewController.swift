@@ -415,6 +415,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
+    private let settingsButton = UIButton(type: .system)
     private let copyMenuView = TerminalCopyMenuView()
     private let ansiRenderer = TerminalAnsiRenderer()
 
@@ -568,6 +569,24 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
 
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        if let gear = UIImage(systemName: "gearshape.fill", withConfiguration: symbolConfig) {
+            settingsButton.setImage(gear, for: .normal)
+        } else {
+            settingsButton.setTitle("Aa", for: .normal)
+            settingsButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        }
+        settingsButton.tintColor = .white
+        settingsButton.setTitleColor(.white, for: .normal)
+        settingsButton.backgroundColor = barBackground.withAlphaComponent(0.88)
+        settingsButton.layer.cornerRadius = 18
+        settingsButton.layer.borderWidth = 0.5
+        settingsButton.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        settingsButton.accessibilityLabel = "Settings"
+        settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
+        view.addSubview(settingsButton)
+
         copyMenuView.copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
         copyMenuView.isHidden = true
         view.addSubview(copyMenuView)
@@ -688,6 +707,10 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            settingsButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            settingsButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -8),
+            settingsButton.widthAnchor.constraint(equalToConstant: 36),
+            settingsButton.heightAnchor.constraint(equalToConstant: 36),
         ])
     }
 

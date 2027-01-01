@@ -2,21 +2,22 @@ import UIKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         prepareDocumentsDirectory()
-
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.backgroundColor = .black
-        window.overrideUserInterfaceStyle = .dark
-        window.rootViewController = TerminalViewController()
-        window.makeKeyAndVisible()
-        self.window = window
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SceneDelegate.self
+        return configuration
     }
 
     // iOS shows the app folder in the Files app only after Documents has a file.
@@ -29,6 +30,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         let existing = (try? fm.contentsOfDirectory(atPath: docs.path)) ?? []
         let hasFiles = existing.contains { !$0.hasPrefix(".") }
+        try? fm.createDirectory(at: docs.appendingPathComponent("Apps", isDirectory: true), withIntermediateDirectories: true)
         if hasFiles { return }
         let readme = docs.appendingPathComponent("README.txt")
         try? starterReadme.write(to: readme, atomically: true, encoding: .utf8)
@@ -37,8 +39,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private let starterReadme = """
     KTerm
 
-    Put arm64 iOS programs in Documents/bin, or compile C files with cc.
-    Then type ls in KTerm to see them.
+    Put arm64 iOS programs in Documents/bin, compile C files with cc, or put
+    signed .ipa apps in Documents/Apps. Then type ls in KTerm to see them.
 
     Commands in KTerm:
       help          show the command list
@@ -78,6 +80,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
       km list       list installed packages
       km repo add <url>
       km repo list  manage package repositories
+      ./game.ipa    run an .ipa app from the current folder
+      game.ipa      run Documents/Apps/game.ipa (game also works)
       cert          show the signing certificate status
       cert import <file.p12> [password]
                     import your Apple ID certificate into KTerm
@@ -107,4 +111,48 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
       3. Type: cert import yourcert.p12 yourpassword
       4. Run the program again. KTerm signs a copy on this phone and loads that copy.
     """
+}
+
+@objc(SceneDelegate)
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    static weak var current: SceneDelegate?
+
+    var window: UIWindow?
+    private(set) var windowScene: UIWindowScene?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        self.windowScene = windowScene
+        let window = UIWindow(windowScene: windowScene)
+        window.backgroundColor = .black
+        window.overrideUserInterfaceStyle = .dark
+        window.rootViewController = TerminalViewController()
+        window.makeKeyAndVisible()
+        self.window = window
+        SceneDelegate.current = self
+        IpaLauncher.recordSceneOptions(connectionOptions)
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        IpaLauncher.sceneForward(0)
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        IpaLauncher.sceneForward(1)
+        if !IpaLauncher.shared.isActive {
+            IpaLauncher.shared.focusTerminalInput()
+        }
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        IpaLauncher.sceneForward(2)
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        IpaLauncher.sceneForward(3)
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        IpaLauncher.sceneForward(4)
+    }
 }

@@ -328,6 +328,30 @@ final class Shell {
         return url
     }
 
+    // A bare name resolves to Documents/Apps/<name>.ipa (name.ipa works too).
+    // "./name.ipa" resolves in the current folder. Documents/bin is not searched.
+    func ipaURL(forCommand word: String) -> URL? {
+        guard !word.isEmpty else { return nil }
+        let candidate: URL?
+        if word.hasPrefix("./") {
+            let raw = String(word.dropFirst(2))
+            guard !raw.isEmpty, raw.lowercased().hasSuffix(".ipa") else { return nil }
+            candidate = resolve(raw)
+        } else if !word.contains("/") {
+            let fileName = word.lowercased().hasSuffix(".ipa") ? word : word + ".ipa"
+            let apps = documentsURL.appendingPathComponent("Apps", isDirectory: true)
+            candidate = apps.appendingPathComponent(fileName).standardizedFileURL
+        } else {
+            candidate = nil
+        }
+        guard let url = candidate else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        return url
+    }
+
     private func writeText(_ text: String, to url: URL, append: Bool) -> String? {
         let fm = FileManager.default
         if isDirectory(url) {

@@ -406,6 +406,7 @@ final class ConsoleModel {
     private var lookupGeneration = 0
     private var lookupActive = false
     private var kmBusy = false
+    private var ipaBusy = false
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -420,7 +421,7 @@ final class ConsoleModel {
     }
 
     var isBusy: Bool {
-        isRunning || pingStop != nil || ccStop != nil || kmBusy
+        isRunning || pingStop != nil || ccStop != nil || kmBusy || ipaBusy
     }
 
     var isProgramRunning: Bool {
@@ -465,6 +466,10 @@ final class ConsoleModel {
         }
         if kmBusy {
             emitLine("[km is running. Wait for it to finish.]")
+            return
+        }
+        if ipaBusy {
+            emitLine("[An app is still preparing. Wait for it to finish.]")
             return
         }
         if pingStop != nil {
@@ -535,6 +540,14 @@ final class ConsoleModel {
             if shell.isBuiltinCommand(command) {
                 let result = shell.runBuiltinResult(command: command, tokens: rest)
                 emit(result.output, style: result.isError ? .error : .normal)
+            } else if let ipaURL = shell.ipaURL(forCommand: commandWord) {
+                for token in rest {
+                    if case .redirect(_) = token {
+                        emitErrorLine("\(commandWord): redirect (>) is not supported here.")
+                        return
+                    }
+                }
+                startIpa(url: ipaURL)
             } else if let programURL = shell.executableURL(forCommand: commandWord) {
                 var arguments: [String] = []
                 for token in rest {
@@ -726,6 +739,8 @@ final class ConsoleModel {
           host <host>   same as nslookup
           ./name [args] run a program file in the current folder
           <name> [args] run a program from Documents/bin when a file with that name exists
+          ./game.ipa    run an .ipa app from the current folder
+          game.ipa      run Documents/Apps/game.ipa (game also works)
           km <command>  package manager: update, search, info, add, del, list, repo
                         km add installs into Documents/bin so the bare name runs
           run <name>    load <current folder>/<name>.dylib and call \(entrySymbolName)
@@ -768,6 +783,44 @@ final class ConsoleModel {
 
         \(describeFlags(flags))
         """
+    }
+
+    private func startIpa(url: URL) {
+        if IpaLauncher.shared.isActive {
+            emitErrorLine("An app is already running.")
+            return
+        }
+        ipaBusy = true
+        onPromptChange?()
+        let docs = shell.documentsURL
+        let name = url.lastPathComponent
+        emitLine("[Preparing \(name)...]")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let prepared = try IpaLauncher.prepare(ipaURL: url, documentsURL: docs) { line in
+                    self?.emit(line + "\n")
+                }
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.ipaBusy = false
+                    self.onPromptChange?()
+                    do {
+                        try IpaLauncher.shared.launch(prepared: prepared) { [weak self] in
+                            self?.emitLine("[App closed]")
+                        }
+                    } catch {
+                        self.emitErrorLine("\(name): \(error.localizedDescription)")
+                    }
+                }
+            } catch {
+                let message = "\(name): \(error.localizedDescription)"
+                DispatchQueue.main.async {
+                    self?.ipaBusy = false
+                    self?.onPromptChange?()
+                    self?.emitErrorLine(message)
+                }
+            }
+        }
     }
 
     private func kmCommand(tokens: [Shell.Token]) {
