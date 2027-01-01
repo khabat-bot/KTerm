@@ -64,12 +64,15 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns) 
     }
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0) {
+        master = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    }
+    if (master < 0) {
         return -1;
     }
-    if (grantpt(master) != 0 || unlockpt(master) != 0) {
-        close(master);
-        return -1;
-    }
+    /* Some libc implementations provide these as no-ops or return an error
+     * even when the pty is usable, so try to open the slave regardless. */
+    grantpt(master);
+    unlockpt(master);
     const char *name = ptsname(master);
     if (name == NULL) {
         close(master);
