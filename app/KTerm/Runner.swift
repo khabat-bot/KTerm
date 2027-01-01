@@ -1389,6 +1389,8 @@ final class ConsoleModel {
                 lines.append("KTerm signed the copy with your imported certificate, but iOS still refused it.")
                 lines.append("Signing may not have completed, or the certificate does not match this install of KTerm.")
                 lines.append("Import the certificate again: cert clear, then cert import <file.p12> <password>.")
+                lines.append("Signing identity: \(ZSigner.shared.identityInfo())")
+                lines.append("Bundle id: \(Bundle.main.bundleIdentifier ?? "none")")
             } else {
                 lines.append("What this means: iOS refused the code signature on the dylib.")
                 lines.append("An unsigned or ad-hoc signed dylib will not load, even with JIT or a debugger on.")

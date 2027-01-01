@@ -42,7 +42,7 @@ index 0c591ef..9102449 100644
  		write(STDOUT_FILENO, szColor, strlen(szColor));
  	}
 diff --git a/src/openssl.cpp b/src/openssl.cpp
-index aca1b6b..581de6a 100644
+index aca1b6b..495c53c 100644
 --- a/src/openssl.cpp
 +++ b/src/openssl.cpp
 @@ -834,23 +834,45 @@ bool ZSignAsset::Init(
@@ -130,7 +130,7 @@ index aca1b6b..581de6a 100644
  		if (NULL != bioCert) {
  			x509Cert = PEM_read_bio_X509(bioCert, NULL, 0, NULL);
  			if (NULL == x509Cert) {
-@@ -949,6 +975,40 @@ bool ZSignAsset::Init(
+@@ -949,6 +975,49 @@ bool ZSignAsset::Init(
  		return false;
  	}
  
@@ -166,6 +166,15 @@ index aca1b6b..581de6a 100644
 +	if (X509_cmp_current_time(X509_get0_notAfter(x509Cert)) < 0) {
 +		ZLog::Error(">>> This certificate has expired. Import the certificate that SideStore used to sign this install of KTerm.\n");
 +		return false;
++	}
++
++	// Apple's codesigner takes the team identifier from the signing certificate's OU.
++	// The provisioning profile's TeamIdentifier should agree, but the certificate is
++	// what the verifier compares the CodeDirectory teamID against.
++	unsigned char certOU[256];
++	int certOULen = X509_NAME_get_text_by_NID(X509_get_subject_name(x509Cert), NID_organizationalUnitName, (char *)certOU, sizeof(certOU));
++	if (certOULen > 0 && (size_t)certOULen < sizeof(certOU)) {
++		m_strTeamId.assign((const char *)certOU, (size_t)certOULen);
 +	}
 +
  	if (!GetCertSubjectCN(x509Cert, m_strSubjectCN)) {
