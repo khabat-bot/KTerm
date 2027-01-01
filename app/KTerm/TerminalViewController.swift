@@ -31,6 +31,100 @@ private final class TerminalKeyButton: UIButton {
     }
 }
 
+private let kTerminalBlinkAttribute = NSAttributedString.Key("KTermTerminalBlink")
+
+// Blink SGR state stored on attributed runs so the view can toggle them.
+private final class TerminalBlinkState: NSObject {
+    let foreground: UIColor
+    let background: UIColor?
+    let hiddenColor: UIColor
+    let rapid: Bool
+
+    init(foreground: UIColor, background: UIColor?, hiddenColor: UIColor, rapid: Bool) {
+        self.foreground = foreground
+        self.background = background
+        self.hiddenColor = hiddenColor
+        self.rapid = rapid
+    }
+}
+
+// Completion candidates shown under the input line, without adding output lines.
+private final class TerminalCompletionPanel: UIView {
+    private let scrollView = UIScrollView()
+    private let label = UILabel()
+    private let padding: CGFloat = 10
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.08, alpha: 0.98)
+        layer.cornerRadius = 12
+        layer.borderWidth = 0.5
+        layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        clipsToBounds = true
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.showsVerticalScrollIndicator = true
+        scrollView.indicatorStyle = .white
+        scrollView.alwaysBounceVertical = false
+        addSubview(scrollView)
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.numberOfLines = 0
+        label.lineBreakMode = .byClipping
+        scrollView.addSubview(label)
+
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            label.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: padding),
+            label.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -padding),
+            label.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: padding),
+            label.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -padding),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func update(candidates: [String], maxWidth: CGFloat, textColor: UIColor, folderColor: UIColor) -> CGFloat {
+        let font = UIFont(name: "Menlo-Regular", size: 13) ?? UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
+        let itemWidth = candidates.map { ($0 as NSString).size(withAttributes: measureAttributes).width }.max() ?? 0
+        let gap: CGFloat = 16
+        let contentWidth = max(60, maxWidth - padding * 2)
+        let columns = max(1, min(candidates.count, Int((contentWidth + gap) / max(1, itemWidth + gap))))
+        let cellWidth = itemWidth + gap
+        let rowCount = (candidates.count + columns - 1) / columns
+        let result = NSMutableAttributedString()
+        for row in 0..<rowCount {
+            for column in 0..<columns {
+                let index = row * columns + column
+                guard index < candidates.count else { break }
+                let item = candidates[index]
+                let color = item.hasSuffix("/") ? folderColor : textColor
+                result.append(NSAttributedString(string: item, attributes: [.font: font, .foregroundColor: color]))
+                if column < columns - 1 && index < candidates.count - 1 {
+                    let used = (item as NSString).size(withAttributes: measureAttributes).width
+                    let spaces = max(1, Int(ceil((cellWidth - used) / font.pointSize)))
+                    result.append(NSAttributedString(string: String(repeating: " ", count: spaces), attributes: measureAttributes))
+                }
+            }
+            if row < rowCount - 1 {
+                result.append(NSAttributedString(string: "\n", attributes: measureAttributes))
+            }
+        }
+        label.preferredMaxLayoutWidth = contentWidth
+        label.attributedText = result
+        accessibilityLabel = "Completions: " + candidates.joined(separator: ", ")
+        let measured = label.sizeThatFits(CGSize(width: contentWidth, height: CGFloat.greatestFiniteMagnitude)).height
+        return max(44, min(140, ceil(measured) + padding * 2))
+    }
+}
+
 // Floating Copy button shown while text is selected. It lives outside the
 // scrollable text view so it stays reachable while dragging handles or when
 // the selection has been scrolled off screen.
@@ -95,6 +189,8 @@ private struct TerminalAnsiStyle {
     var underline = false
     var strikethrough = false
     var reverse = false
+    var blink = false
+    var blinkRapid = false
 
     mutating func reset() {
         foreground = nil
@@ -105,6 +201,8 @@ private struct TerminalAnsiStyle {
         underline = false
         strikethrough = false
         reverse = false
+        blink = false
+        blinkRapid = false
     }
 }
 
@@ -321,6 +419,12 @@ private final class TerminalAnsiRenderer {
                 style.italic = true
             case 4:
                 style.underline = true
+            case 5:
+                style.blink = true
+                style.blinkRapid = false
+            case 6:
+                style.blink = true
+                style.blinkRapid = true
             case 7:
                 style.reverse = true
             case 9:
@@ -332,6 +436,9 @@ private final class TerminalAnsiRenderer {
                 style.italic = false
             case 24:
                 style.underline = false
+            case 25:
+                style.blink = false
+                style.blinkRapid = false
             case 27:
                 style.reverse = false
             case 29:
@@ -403,6 +510,14 @@ private final class TerminalAnsiRenderer {
         }
         if style.strikethrough {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if style.blink {
+            attributes[kTerminalBlinkAttribute] = TerminalBlinkState(
+                foreground: foreground,
+                background: background,
+                hiddenColor: defaultBackground,
+                rapid: style.blinkRapid
+            )
         }
         return attributes
     }
@@ -479,6 +594,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private var ctrlPending = false
 
+    private var blinkTimer: Timer?
+    private var blinkTick = 0
+    private var completionPanel: TerminalCompletionPanel?
+    private let completionPanelGap: CGFloat = 6
+
     private let commandNames = [
         "cat", "cd", "cert", "clear", "cp", "echo", "help", "host",
         "ls", "mkdir", "mv", "nslookup", "ping", "pwd", "rm", "run", "touch"
@@ -517,6 +637,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     deinit {
+        blinkTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -798,6 +919,158 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return ("M" as NSString).size(withAttributes: [.font: font]).width
     }
 
+    // MARK: - ANSI blink
+
+    private func containsBlinkAttribute(_ attributed: NSAttributedString) -> Bool {
+        guard attributed.length > 0 else { return false }
+        var found = false
+        attributed.enumerateAttribute(
+            kTerminalBlinkAttribute,
+            in: NSRange(location: 0, length: attributed.length),
+            options: []
+        ) { value, _, stop in
+            if value is TerminalBlinkState {
+                found = true
+                stop.pointee = ObjCBool(true)
+            }
+        }
+        return found
+    }
+
+    private func blinkIsHidden(_ state: TerminalBlinkState, tick: Int) -> Bool {
+        if state.rapid {
+            return tick % 2 == 1
+        }
+        return tick % 4 >= 2
+    }
+
+    private func ensureBlinkTimer() {
+        guard blinkTimer == nil else { return }
+        blinkTick = 0
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.advanceBlink()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        blinkTimer = timer
+    }
+
+    private func stopBlinkTimer() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        blinkTick = 0
+    }
+
+    private func advanceBlink() {
+        let storage = textView.textStorage
+        let length = storage.length
+        guard length > 0 else {
+            stopBlinkTimer()
+            return
+        }
+        blinkTick += 1
+        var updates: [(NSRange, TerminalBlinkState)] = []
+        storage.enumerateAttribute(
+            kTerminalBlinkAttribute,
+            in: NSRange(location: 0, length: length),
+            options: []
+        ) { value, range, _ in
+            if let state = value as? TerminalBlinkState {
+                updates.append((range, state))
+            }
+        }
+        guard !updates.isEmpty else {
+            stopBlinkTimer()
+            return
+        }
+        applyBlinkUpdates(updates, tick: blinkTick)
+    }
+
+    private func applyBlinkUpdates(_ updates: [(NSRange, TerminalBlinkState)], tick: Int) {
+        guard !updates.isEmpty else { return }
+        let storage = textView.textStorage
+        let length = storage.length
+        isMutatingText = true
+        storage.beginEditing()
+        for (range, state) in updates {
+            guard range.location < length else { continue }
+            let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
+            if blinkIsHidden(state, tick: tick) {
+                storage.addAttribute(.foregroundColor, value: state.hiddenColor, range: clamped)
+                storage.addAttribute(.backgroundColor, value: state.hiddenColor, range: clamped)
+            } else {
+                storage.addAttribute(.foregroundColor, value: state.foreground, range: clamped)
+                if let background = state.background {
+                    storage.addAttribute(.backgroundColor, value: background, range: clamped)
+                } else {
+                    storage.removeAttribute(.backgroundColor, range: clamped)
+                }
+            }
+        }
+        storage.endEditing()
+        isMutatingText = false
+    }
+
+    // MARK: - Completion panel
+
+    private func ensureCompletionPanel() -> TerminalCompletionPanel {
+        if let panel = completionPanel {
+            return panel
+        }
+        let panel = TerminalCompletionPanel()
+        panel.isHidden = true
+        view.addSubview(panel)
+        completionPanel = panel
+        return panel
+    }
+
+    private func showCompletionPanel(_ candidates: [String]) {
+        guard !candidates.isEmpty else {
+            hideCompletionPanel()
+            return
+        }
+        let panel = ensureCompletionPanel()
+        let maxWidth = max(120, view.bounds.width - 24)
+        let height = panel.update(
+            candidates: candidates,
+            maxWidth: maxWidth,
+            textColor: outputColor,
+            folderColor: folderColor
+        )
+        panel.isHidden = false
+        let inset = height + completionPanelGap + 4
+        textView.contentInset.bottom = inset
+        textView.verticalScrollIndicatorInsets.bottom = inset
+        view.layoutIfNeeded()
+        if stickToBottom && !hasActiveSelection {
+            scrollToBottom(animated: false)
+        } else {
+            scrollCursorIntoViewIfNeeded()
+        }
+        let caretRect = textView.caretRect(for: textView.endOfDocument)
+        var lineBottom = textView.frame.maxY - completionPanelGap - height
+        if !caretRect.isNull && !caretRect.isInfinite && caretRect.height > 0 {
+            let caretInView = textView.convert(caretRect, to: view)
+            lineBottom = caretInView.maxY + completionPanelGap
+        }
+        let topLimit = view.safeAreaInsets.top + 8
+        let bottomLimit = textView.frame.maxY - completionPanelGap - height
+        let y = max(topLimit, min(lineBottom, bottomLimit))
+        panel.frame = CGRect(x: 12, y: y, width: maxWidth, height: height)
+    }
+
+    private func hideCompletionPanel() {
+        guard let panel = completionPanel, !panel.isHidden else { return }
+        panel.isHidden = true
+        textView.contentInset.bottom = 0
+        textView.verticalScrollIndicatorInsets.bottom = 0
+        view.layoutIfNeeded()
+        if stickToBottom && !hasActiveSelection {
+            scheduleScrollToBottom()
+        } else {
+            scrollCursorIntoViewIfNeeded()
+        }
+    }
+
     // MARK: - Prompt and tail
 
     private var inputStart: Int {
@@ -1022,6 +1295,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func handleModelClear() {
         cancelSelectionSettle()
+        hideCompletionPanel()
+        stopBlinkTimer()
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
@@ -1089,6 +1364,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func clearInputLine() {
+        hideCompletionPanel()
         resetHistoryPosition()
         setInputText("", cursorOffset: 0)
         if !textView.isFirstResponder {
@@ -1598,6 +1874,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyUp() {
+        hideCompletionPanel()
         guard !commandHistory.isEmpty else { return }
         if let index = historyIndex {
             if index > 0 {
@@ -1614,6 +1891,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyDown() {
+        hideCompletionPanel()
         guard let index = historyIndex else { return }
         if index < commandHistory.count - 1 {
             let newIndex = index + 1
@@ -1631,6 +1909,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func send() {
         clearCtrlPending()
+        hideCompletionPanel()
         guard textView.markedTextRange == nil else { return }
         if reverseSearchActive {
             acceptReverseSearchForSend()
@@ -1655,6 +1934,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func interruptPressed() {
         clearCtrlPending()
+        hideCompletionPanel()
         if reverseSearchActive {
             cancelReverseSearch()
             ensureFirstResponder()
@@ -1689,6 +1969,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         clearCtrlPending()
         if reverseSearchActive {
             cancelReverseSearch()
+            ensureFirstResponder()
+            return
+        }
+        if let panel = completionPanel, !panel.isHidden {
+            hideCompletionPanel()
             ensureFirstResponder()
             return
         }
@@ -1730,6 +2015,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func pasteTapped() {
         clearCtrlPending()
+        hideCompletionPanel()
         if reverseSearchActive { cancelReverseSearch() }
         guard let raw = UIPasteboard.general.string, !raw.isEmpty else {
             ensureFirstResponder()
@@ -1903,6 +2189,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func controlClearScreen() {
         cancelSelectionSettle()
+        hideCompletionPanel()
+        stopBlinkTimer()
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
@@ -1991,15 +2279,18 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             let typed = context.prefix.lowercased()
             let matches = commandNames.filter { $0.hasPrefix(typed) }.sorted()
             guard !matches.isEmpty else {
+                hideCompletionPanel()
                 ensureFirstResponder()
                 return
             }
             if matches.count == 1 {
+                hideCompletionPanel()
                 replaceToken(in: text, from: context.rawStart, with: matches[0] + " ")
-            } else if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
-                replaceToken(in: text, from: context.rawStart, with: common)
             } else {
-                model.showSystemLine(matches.joined(separator: "  "))
+                if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
+                    replaceToken(in: text, from: context.rawStart, with: common)
+                }
+                showCompletionPanel(matches)
             }
             ensureFirstResponder()
             return
@@ -2007,10 +2298,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
         let matches = model.completionCandidates(for: context.prefix)
         guard !matches.isEmpty else {
+            hideCompletionPanel()
             ensureFirstResponder()
             return
         }
         if matches.count == 1 {
+            hideCompletionPanel()
             let value = matches[0]
             let isFolder = value.hasSuffix("/")
             let token = formatCompletion(value, wasQuoted: context.quote != nil, addSpace: !isFolder)
@@ -2021,9 +2314,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
             let token = formatCompletion(common, wasQuoted: context.quote != nil, addSpace: false)
             replaceToken(in: text, from: context.rawStart, with: token)
-        } else {
-            model.showSystemLine(matches.joined(separator: "  "))
         }
+        showCompletionPanel(matches)
         ensureFirstResponder()
     }
 
@@ -2139,6 +2431,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         guard textView === self.textView else { return true }
         if textView.markedTextRange != nil {
             return true
+        }
+        if text != "\t" {
+            hideCompletionPanel()
         }
         if reverseSearchActive {
             if ctrlPending, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
@@ -2337,6 +2632,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         let attributed = attributedOutput(text, style: style)
         guard attributed.length > 0 else { return }
+        let hasBlink = containsBlinkAttribute(attributed)
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
         let wasAtBottom = stickToBottom
@@ -2372,6 +2668,20 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
+        if hasBlink {
+            let blinkRange = NSRange(location: insertionPoint, length: delta)
+            if blinkTimer == nil {
+                ensureBlinkTimer()
+            } else {
+                var updates: [(NSRange, TerminalBlinkState)] = []
+                storage.enumerateAttribute(kTerminalBlinkAttribute, in: blinkRange, options: []) { value, range, _ in
+                    if let state = value as? TerminalBlinkState {
+                        updates.append((range, state))
+                    }
+                }
+                applyBlinkUpdates(updates, tick: blinkTick)
+            }
+        }
         trimOutputIfNeeded()
         syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {

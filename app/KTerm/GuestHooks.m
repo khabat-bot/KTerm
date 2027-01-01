@@ -1044,18 +1044,10 @@ void kterm_guest_ui_stop(void) {
     if (gOldApplicationDelegate) {
         app.delegate = gOldApplicationDelegate;
     }
-    for (UIWindow *window in gGuestWindows) {
-        window.hidden = YES;
-        window.windowScene = nil;
-        window.rootViewController = nil;
-    }
-    gGuestWindows = nil;
-    gGuestSceneDelegate = nil;
-    gGuestWindowScene = nil;
-    gGuestDelegate = nil;
-    gOldApplicationDelegate = nil;
-    gGuestUIActive = NO;
 
+    // Bring the host terminal window back before detaching the guest window,
+    // so the scene always has a key window and the guest is not torn down
+    // while it is still key (which can crash UIKit when closing in the foreground).
     NSArray<UIWindow *> *oldWindows = gOldWindows;
     UIWindow *oldKeyWindow = gOldKeyWindow;
     gOldWindows = nil;
@@ -1068,6 +1060,23 @@ void kterm_guest_ui_stop(void) {
     } else if (oldWindows.count > 0) {
         [oldWindows.firstObject makeKeyAndVisible];
     }
+
+    if (gGuestWindows.count > 0) {
+        @try {
+            for (UIWindow *window in gGuestWindows) {
+                window.hidden = YES;
+                window.windowScene = nil;
+                window.rootViewController = nil;
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+    gGuestWindows = nil;
+    gGuestSceneDelegate = nil;
+    gGuestWindowScene = nil;
+    gGuestDelegate = nil;
+    gOldApplicationDelegate = nil;
+    gGuestUIActive = NO;
 }
 
 void kterm_guest_scene_forward(int event) {
