@@ -118,13 +118,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        if stickToBottom && !hasActiveSelection {
-            scrollToBottom(animated: false)
-        }
-    }
-
     // MARK: - Setup
 
     private func buildViews() {
