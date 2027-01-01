@@ -1159,7 +1159,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             x: point.x - textView.textContainerInset.left,
             y: point.y - textView.textContainerInset.top
         )
-        let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: container)
+        let glyphIndex = layoutManager.glyphIndex(for: containerPoint, in: container, fractionOfDistanceThroughGlyph: nil)
         guard glyphIndex < layoutManager.numberOfGlyphs else { return false }
         let candidateIndices = [glyphIndex, glyphIndex - 1, glyphIndex + 1].filter {
             $0 >= 0 && $0 < layoutManager.numberOfGlyphs
