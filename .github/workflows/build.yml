@@ -82,10 +82,11 @@ jobs:
           set -euo pipefail
           TCC_DIR=".build-cache/tcc/ios"
           HOST_CC="$(xcrun --sdk macosx -f clang)"
+          HOST_SDK="$(xcrun --sdk macosx --show-sdk-path)"
           mkdir -p build
-          "$HOST_CC" -O2 -I"$TCC_DIR/headers" -c app/KTerm/tcc_shim.c -o build/tcc_shim_host.o
-          "$HOST_CC" -O2 -c sample/tcc/tcc_api_test.c -o build/tcc_api_test.o
-          "$HOST_CC" build/tcc_shim_host.o build/tcc_api_test.o "$TCC_DIR/libtcc-host.a" -o build/tcc-api-test
+          "$HOST_CC" -isysroot "$HOST_SDK" -O2 -I"$TCC_DIR/headers" -c app/KTerm/tcc_shim.c -o build/tcc_shim_host.o
+          "$HOST_CC" -isysroot "$HOST_SDK" -O2 -c sample/tcc/tcc_api_test.c -o build/tcc_api_test.o
+          "$HOST_CC" -isysroot "$HOST_SDK" build/tcc_shim_host.o build/tcc_api_test.o "$TCC_DIR/libtcc-host.a" -o build/tcc-api-test
           build/tcc-api-test sample/tcc/phone_hello.c build/tcc-api-hello.dylib "$PWD/$TCC_DIR"
           file build/tcc-api-hello.dylib | grep -E "Mach-O 64-bit.*arm64"
           xcrun vtool -show-build build/tcc-api-hello.dylib | grep -E "platform IOS|minos 16.0"
