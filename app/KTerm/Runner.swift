@@ -413,6 +413,8 @@ final class ConsoleModel {
             runCommand(tokens: rest)
         case "edit", "nano":
             editCommand(tokens: rest)
+        case "curl", "wget":
+            curlCommand(name: command, tokens: rest)
         case "cc":
             ccCommand(tokens: rest)
         case "cert":
@@ -577,6 +579,10 @@ final class ConsoleModel {
           history       show the command history
           edit <file>   open the text editor (nano <file> also works)
                         Save: Save key or Ctrl-S. Quit: Ctrl-X or Esc.
+          curl <url> [-o <name>]
+          wget <url> [-o <name>]
+                        download an https file into the current folder;
+                        -O or no -o uses the last part of the URL; --help shows usage
           ping <host> [port]
                         TCP connection check (not ICMP); 4 tries on port 443 or [port]
           nslookup <host>
@@ -601,7 +607,7 @@ final class ConsoleModel {
           echo hello > out.txt
           echo more >> out.txt
         They do not work inside a compiled program's output. cc, run, cert, ping,
-        nslookup, host, help, clear, and edit cannot be used in a pipe.
+        nslookup, host, help, clear, edit, curl, and wget cannot be used in a pipe.
 
         While ping runs, type stop or press Ctrl-C to stop it.
         ping uses a TCP connection check, not ICMP, because a normal iOS app
@@ -686,6 +692,31 @@ final class ConsoleModel {
             if let message = message, !message.isEmpty {
                 self?.emitLine(message)
             }
+        }
+    }
+
+    private func curlCommand(name: String, tokens: [Shell.Token]) {
+        if tokens.contains(where: { token in
+            if case .word(let word) = token {
+                return word.hasPrefix("\u{1F}KTERM_PIPE")
+            }
+            return false
+        }) {
+            emitLine("\(name): pipes work only between KTerm built-ins.")
+            return
+        }
+        var args: [String] = []
+        for token in tokens {
+            switch token {
+            case .word(let word):
+                args.append(word)
+            case .redirect(_):
+                emitLine("\(name): redirect (>) is not supported here.")
+                return
+            }
+        }
+        CurlDownloader.shared.run(command: name, arguments: args, directory: shell.currentDirectory) { [weak self] line in
+            self?.emitLine(line)
         }
     }
 
