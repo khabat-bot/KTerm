@@ -114,7 +114,6 @@ echo "==> Building a clang-built probe dylib"
   -dynamiclib \
   -O2 \
   -fPIC \
-  -fvisibility=hidden \
   -o "$APP/kterm-probe.dylib" \
   "$ROOT/sample/tcc/phone_hello.c"
 

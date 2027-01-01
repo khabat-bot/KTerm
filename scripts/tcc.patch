@@ -12,7 +12,7 @@ index f48f203b..35ab9521 100644
  # endif
  
 diff --git a/tccmacho.c b/tccmacho.c
-index 062646e2..0b753a45 100644
+index 062646e2..194d6d07 100644
 --- a/tccmacho.c
 +++ b/tccmacho.c
 @@ -113,6 +113,7 @@ struct load_command {
@@ -56,7 +56,16 @@ index 062646e2..0b753a45 100644
      struct rpath_command *rpath;
      struct dylinker_command *dyldlc;
      struct symtab_command *symlc;
-@@ -1764,11 +1777,33 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+@@ -1705,6 +1718,8 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+             }
+         } else
+           sk = sk_discard;
++        if (s->data_offset == 0)
++          continue;
+         s->prev = mo->sk_to_sect[sk].s;
+         mo->sk_to_sect[sk].s = s;
+ 	used_segment[skinfo[sk].seg_initial] = 1;
+@@ -1764,11 +1779,33 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
      }
  
      dyldbv = add_lc(mo, LC_BUILD_VERSION, sizeof(*dyldbv));
@@ -91,6 +100,20 @@ index 062646e2..0b753a45 100644
      dyldsv = add_lc(mo, LC_SOURCE_VERSION, sizeof(*dyldsv));
      dyldsv->version = 0;
  
+@@ -1917,6 +1954,13 @@ static void collect_sections(TCCState *s1, struct macho *mo, const char *filenam
+         seg->vmsize = curaddr - seg->vmaddr;
+         seg->filesize = fileofs - seg->fileoff;
+     }
++    /* Apple's Mach-O segments are page aligned. */
++    for (i = 0; i < mo->nseg; i++) {
++        seg = get_segment(mo, i);
++        seg->vmsize = (seg->vmsize + SEG_PAGE_SIZE - 1) & -SEG_PAGE_SIZE;
++        if (strcmp(seg->segname, "__LINKEDIT") != 0)
++            seg->filesize = (seg->filesize + SEG_PAGE_SIZE - 1) & -SEG_PAGE_SIZE;
++    }
+ 
+     /* Fill symtab info */
+     symlc->symoff = mo->symtab->sh_offset;
 diff --git a/tccrun.c b/tccrun.c
 index b390cf70..b462530d 100644
 --- a/tccrun.c
