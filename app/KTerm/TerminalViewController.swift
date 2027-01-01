@@ -261,11 +261,23 @@ private final class TerminalAnsiRenderer {
                 }
                 let plain = String(combined[index..<plainEnd])
                 if !plain.isEmpty {
+                    // Solid color blocks (palette cells or block glyphs) blink
+                    // even when the program did not send SGR 5/6 itself.
+                    let blockGlyphs: Set<Character> = ["█", "●", "◆", "▲", "■", "★"]
+                    let isBlockRun: Bool
+                    if style.background != nil {
+                        isBlockRun = plain.allSatisfy { $0.isWhitespace || blockGlyphs.contains($0) }
+                    } else {
+                        isBlockRun = style.foreground != nil
+                            && plain.contains { blockGlyphs.contains($0) }
+                            && plain.allSatisfy { $0.isWhitespace || blockGlyphs.contains($0) }
+                    }
                     let styled = makeAttributes(
                         regularFont: regularFont,
                         boldFont: boldFont,
                         defaultForeground: defaultForeground,
-                        defaultBackground: defaultBackground
+                        defaultBackground: defaultBackground,
+                        forceBlink: isBlockRun
                     )
                     let chunk = NSAttributedString(string: plain, attributes: styled.attributes)
                     let start = result.length
@@ -414,7 +426,8 @@ private final class TerminalAnsiRenderer {
         regularFont: UIFont,
         boldFont: UIFont,
         defaultForeground: UIColor,
-        defaultBackground: UIColor
+        defaultBackground: UIColor,
+        forceBlink: Bool
     ) -> (attributes: [NSAttributedString.Key: Any], blink: TerminalBlinkState?) {
         var foreground = style.foreground ?? defaultForeground
         var background = style.background
@@ -444,7 +457,7 @@ private final class TerminalAnsiRenderer {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
         var blink: TerminalBlinkState?
-        if style.blink {
+        if style.blink || forceBlink {
             blink = TerminalBlinkState(
                 foreground: foreground,
                 background: background,
