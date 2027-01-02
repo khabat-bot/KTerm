@@ -455,8 +455,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var lastCursorOffset = 0
 
     private let maxOutputChars = 100_000
-    private let floodMaxOutputChars = 6_000
-    private let maxOutputLines = 3_000
+    private let floodMaxOutputChars = 2_048
+    private let maxOutputLines = 1_500
+    private let floodMaxOutputLines = 200
     private let maxInputUnits = 8_000
     private var stickToBottom = true
     private var scrollScheduled = false
@@ -2658,6 +2659,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ansiRenderer.reset()
         }
         let limit = flood ? floodMaxOutputChars : maxOutputChars
+        let lineLimit = flood ? floodMaxOutputLines : maxOutputLines
         let boundedText: String
         if text.utf16.count > limit {
             boundedText = String(text.suffix(limit / 2))
@@ -2703,7 +2705,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
-        trimOutputIfNeeded(limit: limit)
+        trimOutputIfNeeded(limit: limit, lineLimit: lineLimit)
         syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {
             scheduleScrollToBottom()
@@ -2718,16 +2720,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return count
     }
 
-    private func trimOutputIfNeeded(limit: Int? = nil) {
+    private func trimOutputIfNeeded(limit: Int? = nil, lineLimit: Int? = nil) {
         guard !hasActiveSelection else { return }
         let cap = limit ?? maxOutputChars
+        let lineCap = lineLimit ?? maxOutputLines
         let overChars = committedLength > cap
-        let overLines = committedNewlines > maxOutputLines
+        let overLines = committedNewlines > lineCap
         guard overChars || overLines else { return }
         var dropCount = overChars ? committedLength - cap / 2 : 0
         if overLines {
             // Drop roughly enough characters to bring the line count down by half.
-            let surplus = committedNewlines - maxOutputLines / 2
+            let surplus = committedNewlines - lineCap / 2
             if surplus > 0 {
                 let proportion = min(1.0, Double(surplus) / Double(max(1, committedNewlines)))
                 dropCount = max(dropCount, Int(Double(committedLength) * proportion))

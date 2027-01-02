@@ -160,9 +160,9 @@ private final class Session {
     // to about 30 frames per second and big backlogs are trimmed to the newest
     // part, so touches (like Ctrl-C) stay responsive at any output rate.
     private let maxPendingOutputBytes = 256 * 1024
-    private let floodFlushThreshold = 12 * 1024
+    private let floodFlushThreshold = 8 * 1024
     private let floodPendingOutputBytes = 8 * 1024
-    private let floodOutputCharacters = 1024
+    private let floodOutputCharacters = 512
     private let floodFinalOutputCharacters = 4096
     private let outputFlushInterval: TimeInterval = 0.033
     private let outputFlushIntervalNanoseconds: UInt64 = 33_000_000

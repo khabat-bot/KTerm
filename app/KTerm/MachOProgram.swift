@@ -256,6 +256,8 @@ enum MachOProgram {
         var rebuilt: [UInt8] = []
         var commandCount: UInt32 = 0
         var rpaths: [String] = []
+        let normalizeSegments = needsSegmentNormalization(bytes, parsed: parsed)
+        var requiredFileLength = bytes.count
 
         for item in parsed.commands {
             guard item.offset >= minimalHeaderSize, item.offset + item.size <= bytes.count else {
@@ -285,6 +287,13 @@ enum MachOProgram {
                 if path.hasPrefix("/var/jb") {
                     // Drop jailbreak rpaths; the Documents/lib rpath replaces them.
                     continue
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            case lcSegment64:
+                if normalizeSegments, raw.count >= segmentCommandSize {
+                    let segEnd = segmentEnd(raw, normalize: true, requiredFileLength: &requiredFileLength)
+                    raw = segEnd
                 }
                 rebuilt.append(contentsOf: raw)
                 commandCount += 1
@@ -328,7 +337,82 @@ enum MachOProgram {
         }
         writeU32(&bytes, 16, commandCount)
         writeU32(&bytes, 20, UInt32(newSize))
+        if bytes.count < requiredFileLength {
+            bytes.append(contentsOf: [UInt8](repeating: 0, count: requiredFileLength - bytes.count))
+        }
         return bytes
+    }
+
+    private static func alignUp(_ value: UInt64, _ alignment: UInt64) -> UInt64 {
+        guard value > 0 else { return 0 }
+        return (value + alignment - 1) & ~(alignment - 1)
+    }
+
+    // tcc emits segments whose sizes are not page aligned and sections with
+    // size zero. Apple's layout pads segment sizes to the page size and omits
+    // empty sections, while keeping the segment order so fixup indices stay valid.
+    private static func needsSegmentNormalization(_ bytes: [UInt8], parsed: Parsed) -> Bool {
+        for item in parsed.commands where item.cmd == lcSegment64 {
+            guard item.size >= segmentCommandSize, item.offset + item.size <= bytes.count else { continue }
+            let name = string(bytes, item.offset + 8, length: 16)
+            if name == "__PAGEZERO" { continue }
+            let vmsize = readU64(bytes, item.offset + 32)
+            let filesize = readU64(bytes, item.offset + 48)
+            let nsects = Int(readU32(bytes, item.offset + 64))
+            if vmsize != alignUp(vmsize, pageSize) { return true }
+            if name != "__LINKEDIT", filesize > 0, filesize != alignUp(filesize, pageSize) { return true }
+            if name != "__LINKEDIT" {
+                let maxSections = max(0, (item.size - segmentCommandSize) / sectionSize)
+                for index in 0..<min(nsects, maxSections) {
+                    let sectionOffset = item.offset + segmentCommandSize + index * sectionSize
+                    if readU64(bytes, sectionOffset + 40) == 0 { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func segmentEnd(_ raw: [UInt8], normalize: Bool, requiredFileLength: inout Int) -> [UInt8] {
+        guard normalize, raw.count >= segmentCommandSize else { return raw }
+        let name = string(raw, 8, length: 16)
+        var vmsize = readU64(raw, 32)
+        let fileoff = readU64(raw, 40)
+        var filesize = readU64(raw, 48)
+        let nsects = Int(readU32(raw, 64))
+        let sectionsStart = segmentCommandSize
+        let keepEmptySections = name == "__LINKEDIT"
+        var sections: [UInt8] = []
+        var keptCount = 0
+        let availableSections = max(0, (raw.count - sectionsStart) / sectionSize)
+        for index in 0..<min(nsects, availableSections) {
+            let start = sectionsStart + index * sectionSize
+            let section = Array(raw[start..<(start + sectionSize)])
+            if !keepEmptySections, readU64(section, 40) == 0 {
+                continue
+            }
+            sections.append(contentsOf: section)
+            keptCount += 1
+        }
+        if name != "__PAGEZERO" {
+            vmsize = alignUp(vmsize, pageSize)
+            if name != "__LINKEDIT", filesize > 0 {
+                filesize = alignUp(filesize, pageSize)
+            }
+            if vmsize < filesize {
+                vmsize = alignUp(filesize, pageSize)
+            }
+        }
+        var result = Array(raw.prefix(segmentCommandSize))
+        writeU32(&result, 4, UInt32(segmentCommandSize + keptCount * sectionSize))
+        writeU64(&result, 32, vmsize)
+        writeU64(&result, 48, filesize)
+        writeU32(&result, 64, UInt32(keptCount))
+        result.append(contentsOf: sections)
+        let end = fileoff + filesize
+        if end > UInt64(requiredFileLength) {
+            requiredFileLength = Int(min(end, UInt64(Int.max)))
+        }
+        return result
     }
 
     private static func makeDylibCommand(_ cmd: UInt32, name: String) -> [UInt8] {
