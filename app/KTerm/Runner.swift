@@ -1001,13 +1001,42 @@ final class ConsoleModel {
         emitLine("^C")
     }
 
+    func commandCompletions(for prefix: String) -> [String] {
+        let typed = prefix.lowercased()
+        var names = Set(shell.commandCompletionNames())
+        let bin = shell.documentsURL.appendingPathComponent("bin", isDirectory: true)
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(
+            at: bin,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) {
+            for url in urls {
+                let name = url.lastPathComponent
+                if name.hasPrefix(".") && !typed.hasPrefix(".") {
+                    continue
+                }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                    continue
+                }
+                names.insert(name)
+            }
+        }
+        return names.filter { $0.lowercased().hasPrefix(typed) }.sorted()
+    }
+
     func completionCandidates(for prefix: String) -> [String] {
         let fm = FileManager.default
         let docs = shell.documentsURL
         var directory = shell.currentDirectory
         var namePrefix = prefix
         var directoryPrefix = ""
-        if let slash = prefix.lastIndex(of: "/") {
+        if prefix == "~" {
+            directory = docs
+            namePrefix = ""
+            directoryPrefix = "~/"
+        } else if let slash = prefix.lastIndex(of: "/") {
             let dirPart = String(prefix[..<slash])
             namePrefix = String(prefix[prefix.index(after: slash)...])
             directoryPrefix = dirPart + "/"
@@ -1030,7 +1059,7 @@ final class ConsoleModel {
                     directory = docs.appendingPathComponent(relative).standardizedFileURL
                 }
             } else {
-                directory = shell.currentDirectory.appendingPathComponent(dirPart).standardizedFileURL
+                directory = completionDirectory(relativeTo: shell.currentDirectory, appending: dirPart, documents: docs)
             }
             let docsPath = docs.path
             guard directory.path == docsPath || directory.path.hasPrefix(docsPath + "/") else { return [] }
@@ -1056,6 +1085,29 @@ final class ConsoleModel {
             }
         }
         return results.sorted()
+    }
+
+    private func completionDirectory(relativeTo base: URL, appending relative: String, documents: URL) -> URL {
+        let docsPath = documents.path
+        var stack: [String] = []
+        if base.path.hasPrefix(docsPath + "/") {
+            stack = base.path.dropFirst(docsPath.count + 1)
+                .split(separator: "/")
+                .map(String.init)
+        }
+        for component in relative.split(separator: "/", omittingEmptySubsequences: true) {
+            if component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(String(component))
+        }
+        var url = documents
+        for component in stack {
+            url.appendPathComponent(component)
+        }
+        return url.standardizedFileURL
     }
 
     // MARK: - Commands

@@ -490,10 +490,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var savedStickToBottom = true
     private var pendingInteractiveRender = false
 
-    private let commandNames = [
-        "cat", "cd", "cert", "clear", "cp", "echo", "help", "host",
-        "ls", "mkdir", "mv", "nslookup", "ping", "pwd", "rm", "run", "touch"
-    ]
+    private var completionDisplayRange: NSRange?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -794,6 +791,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func applyFontSize(_ size: CGFloat) {
         let clamped = TerminalSettings.clamp(size)
         guard abs(clamped - fontSize) > 0.01 else { return }
+        clearCompletionDisplay()
         fontSize = clamped
         TerminalSettings.fontSize = clamped
 
@@ -870,6 +868,98 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return ("M" as NSString).size(withAttributes: [.font: font]).width
     }
 
+    // MARK: - Completion display
+
+    private func clearCompletionDisplay() {
+        guard let range = completionDisplayRange else { return }
+        completionDisplayRange = nil
+        let storage = textView.textStorage
+        if range.location < storage.length {
+            let clamped = NSRange(location: range.location, length: min(range.length, storage.length - range.location))
+            let wasMutating = isMutatingText
+            isMutatingText = true
+            storage.beginEditing()
+            storage.deleteCharacters(in: clamped)
+            storage.endEditing()
+            isMutatingText = wasMutating
+        }
+        let inputEnd = inputStart + inputLength()
+        if textView.selectedRange.location > inputEnd {
+            setSelection(NSRange(location: inputEnd, length: 0))
+        }
+        if stickToBottom && !hasActiveSelection {
+            scheduleScrollToBottom()
+        } else {
+            scrollCursorIntoViewIfNeeded()
+        }
+    }
+
+    // Show completion matches below the input line as terminal text. The list
+    // lives at the end of the text storage until the next edit, so it looks
+    // like shell completion instead of a floating view.
+    private func showCompletionList(_ candidates: [String]) {
+        guard !candidates.isEmpty else {
+            clearCompletionDisplay()
+            return
+        }
+        guard !tailDetached, tailAttached else { return }
+        clearCompletionDisplay()
+        let font = bodyFont
+        let measureAttributes: [NSAttributedString.Key: Any] = [.font: font]
+        let gapColumns = 2
+        let glyphWidth = max(1, glyphAdvanceWidth(for: font))
+        let horizontalInsets = textView.textContainerInset.left + textView.textContainerInset.right + textView.textContainer.lineFragmentPadding * 2
+        let availableWidth = max(glyphWidth, textView.bounds.width - horizontalInsets)
+        let widths = candidates.map { ($0 as NSString).size(withAttributes: measureAttributes).width }
+        let widest = widths.max() ?? 0
+        let gapWidth = CGFloat(gapColumns) * glyphWidth
+        let cellWidth = widest + gapWidth
+        let columns = max(1, min(candidates.count, Int(floor((availableWidth + gapWidth) / max(1, cellWidth)))))
+        let rowCount = (candidates.count + columns - 1) / columns
+        let block = NSMutableAttributedString()
+        let separatorAttributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: outputColor,
+        ]
+        block.append(NSAttributedString(string: "\n", attributes: separatorAttributes))
+        for row in 0..<rowCount {
+            for column in 0..<columns {
+                let index = row * columns + column
+                guard index < candidates.count else { break }
+                let item = candidates[index]
+                let color = item.hasSuffix("/") ? folderColor : outputColor
+                block.append(NSAttributedString(string: item, attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                ]))
+                if column < columns - 1 && index < candidates.count - 1 {
+                    let spaces = max(gapColumns, Int(ceil((cellWidth - widths[index]) / glyphWidth)))
+                    block.append(NSAttributedString(
+                        string: String(repeating: " ", count: spaces),
+                        attributes: separatorAttributes
+                    ))
+                }
+            }
+            if row < rowCount - 1 {
+                block.append(NSAttributedString(string: "\n", attributes: separatorAttributes))
+            }
+        }
+        let storage = textView.textStorage
+        let location = storage.length
+        isMutatingText = true
+        storage.beginEditing()
+        storage.append(block)
+        storage.endEditing()
+        completionDisplayRange = NSRange(location: location, length: block.length)
+        isMutatingText = false
+        textView.typingAttributes = inputAttributes
+        if stickToBottom && !hasActiveSelection {
+            scheduleScrollToBottom()
+        } else {
+            scrollCursorIntoViewIfNeeded()
+        }
+    }
+
     // MARK: - Prompt and tail
 
     private var inputStart: Int {
@@ -881,7 +971,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func inputLength() -> Int {
-        max(0, textView.textStorage.length - inputStart)
+        max(0, textView.textStorage.length - inputStart - (completionDisplayRange?.length ?? 0))
     }
 
     private func currentInputText() -> String {
@@ -995,6 +1085,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let oldSelection = textView.selectedRange
         let oldInputStart = inputStart
         let oldCursorOffset = lastCursorOffset
+        completionDisplayRange = nil
         isMutatingText = true
         storage.beginEditing()
         if storage.length > committedLength {
@@ -1042,6 +1133,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func removeTail() {
+        completionDisplayRange = nil
         let storage = textView.textStorage
         if storage.length > committedLength {
             isMutatingText = true
@@ -1270,14 +1362,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func handleModelClear() {
         cancelSelectionSettle()
+        let hadTail = tailAttached && !tailDetached
+        let input = hadTail ? currentInputText() : ""
+        let cursor = hadTail ? currentCursorOffset() : 0
+        clearCompletionDisplay()
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
         pendingAnsiReset = false
         ansiRenderer.reset()
-        let hadTail = tailAttached && !tailDetached
-        let input = hadTail ? currentInputText() : ""
-        let cursor = hadTail ? currentCursorOffset() : 0
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
@@ -1306,6 +1399,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func replaceInput(range: NSRange, with text: String, cursor: Int) {
+        clearCompletionDisplay()
         let absLocation = inputStart + range.location
         let length = textView.textStorage.length
         let clampedLocation = max(inputStart, min(absLocation, length))
@@ -1338,6 +1432,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func clearInputLine() {
+        clearCompletionDisplay()
         resetHistoryPosition()
         setInputText("", cursorOffset: 0)
         if !textView.isFirstResponder {
@@ -1346,6 +1441,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func moveInputCursor(to offset: Int) {
+        clearCompletionDisplay()
         let length = inputLength()
         let target = max(0, min(offset, length))
         lastCursorOffset = target
@@ -1419,7 +1515,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func inputSelectionAbsRange() -> NSRange {
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         let selection = textView.selectedRange
         let selectionEnd = selection.location + selection.length
         if selectionEnd <= start {
@@ -1437,7 +1533,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // even for very large clipboard text.
     private func insertInputReplacing(absRange: NSRange, rawText: String, showLimitMessage: Bool) {
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         let location = max(start, min(absRange.location, end))
         let clampedLength = max(0, min(absRange.length, end - location))
         let relLocation = location - start
@@ -1553,6 +1649,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func moveCursorToInputLine() {
         cancelSelectionSettle()
+        clearCompletionDisplay()
         let length = inputLength()
         let offset = max(0, min(lastCursorOffset, length))
         setSelection(NSRange(location: inputStart + offset, length: 0))
@@ -1846,6 +1943,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyUp() {
+        clearCompletionDisplay()
         guard !commandHistory.isEmpty else { return }
         if let index = historyIndex {
             if index > 0 {
@@ -1862,6 +1960,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     private func historyDown() {
+        clearCompletionDisplay()
         guard let index = historyIndex else { return }
         if index < commandHistory.count - 1 {
             let newIndex = index + 1
@@ -1879,6 +1978,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func send() {
         clearCtrlPending()
+        clearCompletionDisplay()
         guard textView.markedTextRange == nil else { return }
         if model.isInteractiveProgramRunning {
             model.sendReturn()
@@ -1908,6 +2008,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func interruptPressed() {
         clearCtrlPending()
+        clearCompletionDisplay()
         if reverseSearchActive {
             cancelReverseSearch()
             ensureFirstResponder()
@@ -1947,6 +2048,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         clearCtrlPending()
         if reverseSearchActive {
             cancelReverseSearch()
+            ensureFirstResponder()
+            return
+        }
+        if completionDisplayRange != nil {
+            clearCompletionDisplay()
             ensureFirstResponder()
             return
         }
@@ -2008,6 +2114,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func pasteTapped() {
         clearCtrlPending()
+        clearCompletionDisplay()
         if reverseSearchActive { cancelReverseSearch() }
         guard let raw = UIPasteboard.general.string, !raw.isEmpty else {
             ensureFirstResponder()
@@ -2195,14 +2302,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func controlClearScreen() {
         cancelSelectionSettle()
+        let input = currentInputText()
+        let cursor = currentCursorOffset()
+        clearCompletionDisplay()
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
         pendingAnsiReset = false
         ansiRenderer.reset()
         hideCopyMenu()
-        let input = currentInputText()
-        let cursor = currentCursorOffset()
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
@@ -2285,19 +2393,21 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         let text = currentInputText()
         let context = completionContext(for: text)
-        if context.isFirstWord {
-            let typed = context.prefix.lowercased()
-            let matches = commandNames.filter { $0.hasPrefix(typed) }.sorted()
+        if context.isFirstWord && !isPathCompletion(context.prefix) {
+            let matches = model.commandCompletions(for: context.prefix)
             guard !matches.isEmpty else {
+                clearCompletionDisplay()
                 ensureFirstResponder()
                 return
             }
             if matches.count == 1 {
+                clearCompletionDisplay()
                 replaceToken(in: text, from: context.rawStart, with: matches[0] + " ")
-            } else if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
-                replaceToken(in: text, from: context.rawStart, with: common)
             } else {
-                model.showSystemLine(matches.joined(separator: "  "))
+                if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
+                    replaceToken(in: text, from: context.rawStart, with: common)
+                }
+                showCompletionList(matches)
             }
             ensureFirstResponder()
             return
@@ -2305,10 +2415,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
         let matches = model.completionCandidates(for: context.prefix)
         guard !matches.isEmpty else {
+            clearCompletionDisplay()
             ensureFirstResponder()
             return
         }
         if matches.count == 1 {
+            clearCompletionDisplay()
             let value = matches[0]
             let isFolder = value.hasSuffix("/")
             let token = formatCompletion(value, wasQuoted: context.quote != nil, addSpace: !isFolder)
@@ -2319,10 +2431,17 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if let common = longestCommonPrefix(matches), common.count > context.prefix.count {
             let token = formatCompletion(common, wasQuoted: context.quote != nil, addSpace: false)
             replaceToken(in: text, from: context.rawStart, with: token)
-        } else {
-            model.showSystemLine(matches.joined(separator: "  "))
         }
+        showCompletionList(matches)
         ensureFirstResponder()
+    }
+
+    private func isPathCompletion(_ prefix: String) -> Bool {
+        prefix.hasPrefix("./")
+            || prefix.hasPrefix("../")
+            || prefix.hasPrefix("/")
+            || prefix.hasPrefix("~")
+            || prefix.contains("/")
     }
 
     private func completionContext(for text: String) -> CompletionContext {
@@ -2461,6 +2580,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if textView.markedTextRange != nil {
             return true
         }
+        if text != "\t" {
+            clearCompletionDisplay()
+        }
         if reverseSearchActive {
             if ctrlPending, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
                scalar != "\n", scalar != "\r", scalar != "\t" {
@@ -2515,7 +2637,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
 
         let start = inputStart
-        let end = textView.textStorage.length
+        let end = inputStart + inputLength()
         if range.location < start {
             let rangeEnd = range.location + range.length
             if rangeEnd <= start {
@@ -2654,6 +2776,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func appendOutputNow(_ text: String, style: TerminalOutputStyle, flood: Bool = false) {
         guard !text.isEmpty else { return }
+        clearCompletionDisplay()
         if interactiveMode { return }
         if style != .normal {
             ansiRenderer.reset()
