@@ -153,10 +153,6 @@ static NSString *gGuestContainerPath = nil;
 static NSBundle *gHostBundle = nil;
 static IMP gOriginalMainBundleIMP = NULL;
 static BOOL gBundleHookActive = NO;
-// Keep closed guest objects alive for the life of the process. Dropping the
-// last reference to a guest app's windows or delegate can run guest teardown
-// code; an exception or crash there would take KTerm down with it.
-static NSMutableArray *gRetiredGuestObjects = nil;
 
 static void **gCFBundleMainSlot = NULL;
 static void *gOldCFBundleMain = NULL;
@@ -165,7 +161,6 @@ static char *gOldProcessPath = NULL;
 static const char **gProgname = NULL;
 static char *gOldProgname = NULL;
 static char *gOriginalDyldExecutablePath = NULL;
-static char *gInjectedExecutablePath = NULL;
 static BOOL gProcessPathPatched = NO;
 static BOOL gDyldPathPatched = NO;
 
@@ -350,27 +345,6 @@ static bool overwriteExecPath(const char *newExecPath) {
     return true;
 }
 
-// dyld keeps the pointer we pass to _NSGetExecutablePath, so the string must
-// stay alive after the call returns (and after this function returns).
-static bool setDyldExecutablePath(const char *path) {
-    if (path == NULL) {
-        return false;
-    }
-    char *copy = strdup(path);
-    if (copy == NULL) {
-        return false;
-    }
-    if (!overwriteExecPath(copy)) {
-        free(copy);
-        return false;
-    }
-    if (gInjectedExecutablePath != NULL) {
-        free(gInjectedExecutablePath);
-    }
-    gInjectedExecutablePath = copy;
-    return true;
-}
-
 // MARK: - Environment and NSUserDefaults isolation
 
 static void saveAndSetEnv(const char *name, const char *value, char **saved) {
@@ -501,7 +475,7 @@ int kterm_guest_hooks_activate(const char *executablePath,
     if (gHostBundle && gHostBundle.executablePath) {
         gOriginalDyldExecutablePath = strdup(gHostBundle.executablePath.fileSystemRepresentation);
     }
-    gDyldPathPatched = setDyldExecutablePath(executablePath);
+    gDyldPathPatched = overwriteExecPath(executablePath);
 
     saveAndSetEnv("HOME", containerPath, &gSavedHOME);
     saveAndSetEnv("CFFIXED_USER_HOME", containerPath, &gSavedCFFixedHome);
@@ -531,16 +505,13 @@ void kterm_guest_hooks_deactivate(void) {
     } @catch (NSException *exception) {
     }
 
-    @try {
-        uninstallDefaultsHook();
-    } @catch (NSException *exception) {
-    }
+    uninstallDefaultsHook();
     restoreEnv("TMPDIR", gSavedTMPDIR); gSavedTMPDIR = NULL;
     restoreEnv("CFFIXED_USER_HOME", gSavedCFFixedHome); gSavedCFFixedHome = NULL;
     restoreEnv("HOME", gSavedHOME); gSavedHOME = NULL;
 
     if (gDyldPathPatched && gOriginalDyldExecutablePath) {
-        setDyldExecutablePath(gOriginalDyldExecutablePath);
+        overwriteExecPath(gOriginalDyldExecutablePath);
     }
     gDyldPathPatched = NO;
     if (gOriginalDyldExecutablePath) {
@@ -562,23 +533,14 @@ void kterm_guest_hooks_deactivate(void) {
     gOldProcessPath = NULL;
     gProcessPathPatched = NO;
 
-    @try {
-        restoreMainCFBundle();
-        if (gBundleHookActive && gOriginalMainBundleIMP != NULL) {
-            Method mainBundleMethod = class_getClassMethod([NSBundle class], @selector(mainBundle));
-            if (mainBundleMethod) {
-                method_setImplementation(mainBundleMethod, gOriginalMainBundleIMP);
-            }
+    restoreMainCFBundle();
+    if (gBundleHookActive && gOriginalMainBundleIMP != NULL) {
+        Method mainBundleMethod = class_getClassMethod([NSBundle class], @selector(mainBundle));
+        if (mainBundleMethod) {
+            method_setImplementation(mainBundleMethod, gOriginalMainBundleIMP);
         }
-    } @catch (NSException *exception) {
     }
     gBundleHookActive = NO;
-    if (gGuestBundle != nil) {
-        if (!gRetiredGuestObjects) {
-            gRetiredGuestObjects = [NSMutableArray array];
-        }
-        [gRetiredGuestObjects addObject:gGuestBundle];
-    }
     gGuestBundle = nil;
     gGuestExecutablePath = nil;
     gGuestBundleIdentifier = nil;
@@ -837,7 +799,7 @@ static NSArray<UIWindow *> *allApplicationWindows(UIApplication *app) {
 static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
     for (UIWindow *window in allApplicationWindows(app)) {
-        if (!window.hidden && window.rootViewController != nil) {
+        if (window.rootViewController != nil) {
             [result addObject:window];
         }
     }
@@ -847,7 +809,7 @@ static NSArray<UIWindow *> *visibleHostWindows(UIApplication *app) {
 static NSArray<UIWindow *> *collectNewWindows(UIApplication *app, NSArray<UIWindow *> *oldWindows) {
     NSMutableArray<UIWindow *> *result = [NSMutableArray array];
     for (UIWindow *window in allApplicationWindows(app)) {
-        if (!window.hidden && ![oldWindows containsObject:window] && window.rootViewController != nil) {
+        if (![oldWindows containsObject:window] && window.rootViewController != nil) {
             [result addObject:window];
         }
     }
@@ -1068,49 +1030,24 @@ void kterm_guest_ui_stop(void) {
     if (!gGuestUIActive && gGuestDelegate == nil && gGuestWindows == nil && gOldWindows == nil) {
         return;
     }
+    UIApplication *app = [UIApplication sharedApplication];
     @try {
-        UIApplication *app = [UIApplication sharedApplication];
-        if (gOldApplicationDelegate) {
-            app.delegate = gOldApplicationDelegate;
+        if (gGuestSceneDelegate && [gGuestSceneDelegate respondsToSelector:@selector(sceneWillResignActive:)]) {
+            [gGuestSceneDelegate sceneWillResignActive:gGuestWindowScene];
         }
-
-        // Bring the host terminal window back before hiding the guest window,
-        // so the scene always has a visible key window.
-        NSArray<UIWindow *> *oldWindows = gOldWindows;
-        UIWindow *oldKeyWindow = gOldKeyWindow;
-        gOldWindows = nil;
-        gOldKeyWindow = nil;
-        for (UIWindow *window in oldWindows) {
-            window.hidden = NO;
-        }
-        if (app.applicationState == UIApplicationStateActive) {
-            if (oldKeyWindow) {
-                [oldKeyWindow makeKeyAndVisible];
-            } else if (oldWindows.count > 0) {
-                [oldWindows.firstObject makeKeyAndVisible];
-            }
-        }
-
-        // Only hide the guest windows and keep them (and the guest delegate)
-        // retained. Detaching windows from the scene or releasing the guest's
-        // root view controller can run guest deallocation code that exits or
-        // crashes inside KTerm's process.
-        if (!gRetiredGuestObjects) {
-            gRetiredGuestObjects = [NSMutableArray array];
-        }
-        if (gGuestWindows.count > 0) {
-            for (UIWindow *window in gGuestWindows) {
-                window.hidden = YES;
-                [gRetiredGuestObjects addObject:window];
-            }
-        }
-        if (gGuestSceneDelegate) {
-            [gRetiredGuestObjects addObject:gGuestSceneDelegate];
-        }
-        if (gGuestDelegate) {
-            [gRetiredGuestObjects addObject:gGuestDelegate];
+        if (gGuestDelegate && [gGuestDelegate respondsToSelector:@selector(applicationWillTerminate:)]) {
+            [gGuestDelegate applicationWillTerminate:app];
         }
     } @catch (NSException *exception) {
+    }
+
+    if (gOldApplicationDelegate) {
+        app.delegate = gOldApplicationDelegate;
+    }
+    for (UIWindow *window in gGuestWindows) {
+        window.hidden = YES;
+        window.windowScene = nil;
+        window.rootViewController = nil;
     }
     gGuestWindows = nil;
     gGuestSceneDelegate = nil;
@@ -1118,6 +1055,19 @@ void kterm_guest_ui_stop(void) {
     gGuestDelegate = nil;
     gOldApplicationDelegate = nil;
     gGuestUIActive = NO;
+
+    NSArray<UIWindow *> *oldWindows = gOldWindows;
+    UIWindow *oldKeyWindow = gOldKeyWindow;
+    gOldWindows = nil;
+    gOldKeyWindow = nil;
+    for (UIWindow *window in oldWindows) {
+        window.hidden = NO;
+    }
+    if (oldKeyWindow) {
+        [oldKeyWindow makeKeyAndVisible];
+    } else if (oldWindows.count > 0) {
+        [oldWindows.firstObject makeKeyAndVisible];
+    }
 }
 
 void kterm_guest_scene_forward(int event) {

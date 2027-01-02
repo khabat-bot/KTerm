@@ -32,11 +32,6 @@ int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns);
  * query it see the current view size. Returns 0 on success. */
 int kterm_set_pty_size(int fd, int rows, int columns);
 
-/* Makes isatty report true for the standard fds in a loaded program image.
- * Used when stdout is a pipe fallback but the program should still see a
- * terminal and emit its colored output. Returns 0 on success. */
-int kterm_program_force_tty(const void *imageHeader);
-
 #ifdef __cplusplus
 }
 #endif

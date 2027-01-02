@@ -31,19 +31,6 @@ private final class TerminalKeyButton: UIButton {
     }
 }
 
-// Blink SGR state for a run of terminal output.
-private final class TerminalBlinkState: NSObject {
-    let foreground: UIColor
-    let hiddenForeground: UIColor
-    let rapid: Bool
-
-    init(foreground: UIColor, hiddenForeground: UIColor, rapid: Bool) {
-        self.foreground = foreground
-        self.hiddenForeground = hiddenForeground
-        self.rapid = rapid
-    }
-}
-
 // Floating Copy button shown while text is selected. It lives outside the
 // scrollable text view so it stays reachable while dragging handles or when
 // the selection has been scrolled off screen.
@@ -108,8 +95,6 @@ private struct TerminalAnsiStyle {
     var underline = false
     var strikethrough = false
     var reverse = false
-    var blink = false
-    var blinkRapid = false
 
     mutating func reset() {
         foreground = nil
@@ -120,8 +105,6 @@ private struct TerminalAnsiStyle {
         underline = false
         strikethrough = false
         reverse = false
-        blink = false
-        blinkRapid = false
     }
 }
 
@@ -191,9 +174,8 @@ private final class TerminalAnsiRenderer {
         boldFont: UIFont,
         defaultForeground: UIColor,
         defaultBackground: UIColor
-    ) -> (attributed: NSAttributedString, blinkRuns: [(range: NSRange, state: TerminalBlinkState)]) {
+    ) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        var blinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
         let combined = pending + text
         pending = ""
         var index = combined.startIndex
@@ -255,26 +237,20 @@ private final class TerminalAnsiRenderer {
                 }
                 let plain = String(combined[index..<plainEnd])
                 if !plain.isEmpty {
-                    let styled = makeAttributes(
-                        regularFont: regularFont,
-                        boldFont: boldFont,
-                        defaultForeground: defaultForeground,
-                        defaultBackground: defaultBackground
-                    )
-                    let chunk = NSAttributedString(string: plain, attributes: styled.attributes)
-                    let start = result.length
-                    result.append(chunk)
-                    if let blink = styled.blink {
-                        blinkRuns.append((
-                            range: NSRange(location: start, length: chunk.length),
-                            state: blink
-                        ))
-                    }
+                    result.append(NSAttributedString(
+                        string: plain,
+                        attributes: makeAttributes(
+                            regularFont: regularFont,
+                            boldFont: boldFont,
+                            defaultForeground: defaultForeground,
+                            defaultBackground: defaultBackground
+                        )
+                    ))
                 }
                 index = plainEnd
             }
         }
-        return (result, blinkRuns)
+        return result
     }
 
     private func parseCSI(in text: String, start: String.Index) -> (end: String.Index?, parameters: String?) {
@@ -345,12 +321,6 @@ private final class TerminalAnsiRenderer {
                 style.italic = true
             case 4:
                 style.underline = true
-            case 5:
-                style.blink = true
-                style.blinkRapid = false
-            case 6:
-                style.blink = true
-                style.blinkRapid = true
             case 7:
                 style.reverse = true
             case 9:
@@ -362,9 +332,6 @@ private final class TerminalAnsiRenderer {
                 style.italic = false
             case 24:
                 style.underline = false
-            case 25:
-                style.blink = false
-                style.blinkRapid = false
             case 27:
                 style.reverse = false
             case 29:
@@ -409,7 +376,7 @@ private final class TerminalAnsiRenderer {
         boldFont: UIFont,
         defaultForeground: UIColor,
         defaultBackground: UIColor
-    ) -> (attributes: [NSAttributedString.Key: Any], blink: TerminalBlinkState?) {
+    ) -> [NSAttributedString.Key: Any] {
         var foreground = style.foreground ?? defaultForeground
         var background = style.background
         if style.reverse {
@@ -437,15 +404,7 @@ private final class TerminalAnsiRenderer {
         if style.strikethrough {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
-        var blink: TerminalBlinkState?
-        if style.blink {
-            blink = TerminalBlinkState(
-                foreground: foreground,
-                hiddenForeground: background ?? defaultBackground,
-                rapid: style.blinkRapid
-            )
-        }
-        return (attributes, blink)
+        return attributes
     }
 }
 
@@ -520,9 +479,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private var ctrlPending = false
 
-    private var blinkTimer: DispatchSourceTimer?
-    private var blinkTick = 0
-    private var blinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
     private var completionDisplayRange: NSRange?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -558,7 +514,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     }
 
     deinit {
-        blinkTimer?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -841,69 +796,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return ("M" as NSString).size(withAttributes: [.font: font]).width
     }
 
-    // MARK: - ANSI blink
-
-    private func blinkIsHidden(_ state: TerminalBlinkState, tick: Int) -> Bool {
-        if state.rapid {
-            return tick % 2 == 1
-        }
-        return (tick / 2) % 2 == 1
-    }
-
-    private func ensureBlinkTimer() {
-        guard blinkTimer == nil else { return }
-        blinkTick = 0
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(300))
-        timer.setEventHandler { [weak self] in
-            self?.advanceBlink()
-        }
-        timer.resume()
-        blinkTimer = timer
-    }
-
-    private func stopBlinkTimer() {
-        blinkTimer?.cancel()
-        blinkTimer = nil
-        blinkTick = 0
-    }
-
-    private func advanceBlink() {
-        guard !blinkRuns.isEmpty, textView.textStorage.length > 0 else {
-            stopBlinkTimer()
-            return
-        }
-        blinkTick += 1
-        applyBlinkUpdates(blinkRuns, tick: blinkTick)
-    }
-
-    private func applyBlinkUpdates(_ updates: [(range: NSRange, state: TerminalBlinkState)], tick: Int) {
-        guard !updates.isEmpty else { return }
-        let storage = textView.textStorage
-        let length = storage.length
-        isMutatingText = true
-        storage.beginEditing()
-        for update in updates {
-            let range = update.range
-            let state = update.state
-            guard range.location < length else { continue }
-            let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
-            // Like xterm and VTE, the off phase hides the glyph by drawing it
-            // in the cell's background color; the background itself stays.
-            let color = blinkIsHidden(state, tick: tick) ? state.hiddenForeground : state.foreground
-            storage.addAttribute(.foregroundColor, value: color, range: clamped)
-        }
-        storage.endEditing()
-        isMutatingText = false
-        for update in updates {
-            let range = update.range
-            guard range.location < length else { continue }
-            let clamped = NSRange(location: range.location, length: min(range.length, length - range.location))
-            textView.layoutManager.invalidateDisplay(forCharacterRange: clamped)
-        }
-        textView.setNeedsDisplay()
-    }
-
     // MARK: - Completion display
 
     private func clearCompletionDisplay() {
@@ -1081,16 +973,13 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         return result
     }
 
-    private func attributedOutput(
-        _ text: String,
-        style: TerminalOutputStyle
-    ) -> (attributed: NSAttributedString, blinkRuns: [(range: NSRange, state: TerminalBlinkState)]) {
+    private func attributedOutput(_ text: String, style: TerminalOutputStyle) -> NSAttributedString {
         switch style {
         case .error:
-            return (NSAttributedString(string: text, attributes: [
+            return NSAttributedString(string: text, attributes: [
                 .font: bodyFont,
                 .foregroundColor: errorColor,
-            ]), [])
+            ])
         case .promptEcho:
             let prompt = model.promptText
             if text.hasPrefix(prompt) {
@@ -1101,12 +990,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                     .font: bodyFont,
                     .foregroundColor: outputColor,
                 ]))
-                return (result, [])
+                return result
             }
-            return (NSAttributedString(string: text, attributes: [
+            return NSAttributedString(string: text, attributes: [
                 .font: bodyFont,
                 .foregroundColor: outputColor,
-            ]), [])
+            ])
         case .normal:
             return ansiRenderer.render(
                 text,
@@ -1229,8 +1118,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let input = hadTail ? currentInputText() : ""
         let cursor = hadTail ? currentCursorOffset() : 0
         clearCompletionDisplay()
-        stopBlinkTimer()
-        blinkRuns.removeAll(keepingCapacity: false)
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
@@ -2126,8 +2013,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let input = currentInputText()
         let cursor = currentCursorOffset()
         clearCompletionDisplay()
-        stopBlinkTimer()
-        blinkRuns.removeAll(keepingCapacity: false)
         queuedOutput.removeAll(keepingCapacity: false)
         queuedOutputChars = 0
         pendingTailRefresh = false
@@ -2565,18 +2450,13 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if style != .normal {
             ansiRenderer.reset()
         }
-        let output = attributedOutput(text, style: style)
-        let attributed = output.attributed
+        let attributed = attributedOutput(text, style: style)
         guard attributed.length > 0 else { return }
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
         let wasAtBottom = stickToBottom
         let insertionPoint = committedLength
         let delta = attributed.length
-        let newBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = output.blinkRuns.map { run in
-            (range: NSRange(location: insertionPoint + run.range.location, length: run.range.length),
-             state: run.state)
-        }
 
         isMutatingText = true
         storage.beginEditing()
@@ -2607,14 +2487,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
-        if !newBlinkRuns.isEmpty {
-            blinkRuns.append(contentsOf: newBlinkRuns)
-            if blinkTimer == nil {
-                ensureBlinkTimer()
-            } else {
-                applyBlinkUpdates(newBlinkRuns, tick: blinkTick)
-            }
-        }
         trimOutputIfNeeded()
         syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {
@@ -2640,18 +2512,6 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
         committedLength -= removeLength
-        var shiftedBlinkRuns: [(range: NSRange, state: TerminalBlinkState)] = []
-        for run in blinkRuns {
-            let end = run.range.location + run.range.length
-            if end <= removeLength { continue }
-            let newLocation = max(0, run.range.location - removeLength)
-            let newEnd = end - removeLength
-            shiftedBlinkRuns.append((
-                range: NSRange(location: newLocation, length: newEnd - newLocation),
-                state: run.state
-            ))
-        }
-        blinkRuns = shiftedBlinkRuns
         if tailAttached {
             lastCursorOffset = savedCursor
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))

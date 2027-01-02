@@ -63,7 +63,6 @@ final class IpaLauncher: NSObject {
     private var prepared: PreparedGuestApp?
     private var onClose: (() -> Void)?
     private var overlayWindow: UIWindow?
-    private var hostWindow: UIWindow?
     private var backgroundObserver: NSObjectProtocol?
 
     private override init() { super.init() }
@@ -162,7 +161,6 @@ final class IpaLauncher: NSObject {
         }
         self.prepared = prepared
         self.onClose = onClose
-        self.hostWindow = SceneDelegate.current?.window
 
         var errorBuffer = [CChar](repeating: 0, count: 1024)
         let activateResult: Int32 = prepared.executableURL.path.withCString { execC in
@@ -245,11 +243,7 @@ final class IpaLauncher: NSObject {
     }
 
     @objc private func closeButtonTapped() {
-        // Tear down the overlay only after this touch finishes dispatching, so
-        // the button and its window stay alive until UIKit releases the touch.
-        DispatchQueue.main.async { [weak self] in
-            self?.closeGuest()
-        }
+        closeGuest()
     }
 
     func closeGuest() {
@@ -259,16 +253,12 @@ final class IpaLauncher: NSObject {
             NotificationCenter.default.removeObserver(observer)
             backgroundObserver = nil
         }
-        // Bring the terminal window back before stopping guest code, so the
-        // scene always has a visible key window.
-        if let window = hostWindow ?? SceneDelegate.current?.window {
-            window.isHidden = false
-            if UIApplication.shared.applicationState == .active {
-                window.makeKeyAndVisible()
-            }
-        }
-        kterm_guest_ui_stop()
         overlayWindow?.isHidden = true
+        overlayWindow?.windowScene = nil
+        overlayWindow?.rootViewController = nil
+        overlayWindow = nil
+
+        kterm_guest_ui_stop()
         kterm_guest_hooks_deactivate()
         prepared = nil
         let callback = onClose
@@ -280,20 +270,15 @@ final class IpaLauncher: NSObject {
     private func showCloseOverlay() {
         let scene = SceneDelegate.current?.windowScene
         let window: UIWindow
-        if let existing = overlayWindow {
-            window = existing
+        if let scene = scene {
+            window = UIWindow(windowScene: scene)
         } else {
-            if let scene = scene {
-                window = UIWindow(windowScene: scene)
-            } else {
-                window = UIWindow(frame: UIScreen.main.bounds)
-            }
-            window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
-            window.backgroundColor = .clear
-            window.isOpaque = false
-            window.rootViewController = overlayController()
-            overlayWindow = window
+            window = UIWindow(frame: UIScreen.main.bounds)
         }
+        window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.alert.rawValue + 1)
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.rootViewController = overlayController()
         if let scene = scene {
             let bounds = scene.coordinateSpace.bounds
             var topInset: CGFloat = 0
@@ -308,6 +293,7 @@ final class IpaLauncher: NSObject {
             window.frame = CGRect(x: bounds.width - 86, y: 64, width: 76, height: 36)
         }
         window.isHidden = false
+        overlayWindow = window
     }
 
     private func overlayController() -> UIViewController {
@@ -338,9 +324,8 @@ final class IpaLauncher: NSObject {
     }
 
     private func focusTerminal() {
-        guard let window = hostWindow ?? SceneDelegate.current?.window else { return }
+        guard let window = SceneDelegate.current?.window else { return }
         window.isHidden = false
-        guard UIApplication.shared.applicationState == .active else { return }
         window.makeKeyAndVisible()
         if let rootView = window.rootViewController?.view, let textView = findTextView(in: rootView) {
             textView.becomeFirstResponder()

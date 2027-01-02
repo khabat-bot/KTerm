@@ -40,9 +40,6 @@ private func kterm_open_output_pty(
 @_silgen_name("kterm_set_pty_size")
 private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
-@_silgen_name("kterm_program_force_tty")
-private func kterm_program_force_tty(_ imageHeader: UnsafeRawPointer?) -> Int32
-
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
 
@@ -1614,7 +1611,6 @@ final class ConsoleModel {
         }
 
         let entry: EntryFunction
-        var programHeader: UnsafeRawPointer?
         if loadedAsExecutable {
             guard let offset = entryOffset,
                   let base = loadedImageBase(handle: handle, loadPath: loadPath, fileName: fileName, firstNewIndex: imageCountBefore) else {
@@ -1625,7 +1621,6 @@ final class ConsoleModel {
                 }
                 return
             }
-            programHeader = base
             entry = unsafeBitCast(base.advanced(by: Int(offset)), to: EntryFunction.self)
         } else {
             guard let symbol = dlsym(handle, programEntrySymbolName) else {
@@ -1655,8 +1650,7 @@ final class ConsoleModel {
         var outputRead: Int32 = -1
         var outputWrite: Int32 = -1
         let terminalSize = self.currentTerminalSize()
-        let usingPty = kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) == 0
-        if !usingPty {
+        if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
             if let fallback = makePipe() {
                 outputRead = fallback.read
                 outputWrite = fallback.write
@@ -1729,18 +1723,8 @@ final class ConsoleModel {
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
 
-        if !usingPty, let programHeader = programHeader {
-            _ = kterm_program_force_tty(programHeader)
-        }
-        let savedNoColor = getenv("NO_COLOR").map { String(cString: $0) }
-        _ = unsetenv("NO_COLOR")
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
-        if let savedNoColor = savedNoColor {
-            savedNoColor.withCString { _ = setenv("NO_COLOR", $0, 1) }
-        } else {
-            _ = unsetenv("NO_COLOR")
-        }
 
         for pointer in cArgs {
             if let pointer = pointer {
@@ -1903,15 +1887,8 @@ final class ConsoleModel {
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
 
-        let savedNoColor = getenv("NO_COLOR").map { String(cString: $0) }
-        _ = unsetenv("NO_COLOR")
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
-        if let savedNoColor = savedNoColor {
-            savedNoColor.withCString { _ = setenv("NO_COLOR", $0, 1) }
-        } else {
-            _ = unsetenv("NO_COLOR")
-        }
 
         for pointer in cArgs {
             if let pointer = pointer {
