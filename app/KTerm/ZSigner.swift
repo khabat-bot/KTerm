@@ -24,6 +24,13 @@ private func kterm_zsign_sign(
     _ err: UnsafeMutablePointer<CChar>?, _ errLen: Int
 ) -> Int32
 
+@_silgen_name("kterm_zsign_signature_matches")
+private func kterm_zsign_signature_matches(
+    _ path: UnsafePointer<CChar>?,
+    _ p12: UnsafeRawPointer?, _ p12Len: Int, _ password: UnsafePointer<CChar>?,
+    _ err: UnsafeMutablePointer<CChar>?, _ errLen: Int
+) -> Int32
+
 struct ZSignError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -215,6 +222,28 @@ final class ZSigner {
 
     // MARK: - Sign
 
+    // True when url already has a valid code signature made by the certificate
+    // in the keychain. An edited or replaced file fails the code page hashes,
+    // and a signature made with another certificate fails the certificate check.
+    func signatureMatchesIdentity(at url: URL) -> Bool {
+        guard let identity = loadIdentity() else { return false }
+        var err = [CChar](repeating: 0, count: 512)
+        let rc: Int32 = url.path.withCString { pathC in
+            identity.p12.withUnsafeBytes { p12Raw in
+                identity.password.withCString { passwordC in
+                    err.withUnsafeMutableBufferPointer { errBuf in
+                        kterm_zsign_signature_matches(
+                            pathC,
+                            p12Raw.baseAddress, identity.p12.count, passwordC,
+                            errBuf.baseAddress, errBuf.count
+                        )
+                    }
+                }
+            }
+        }
+        return rc == 0
+    }
+
     // Signs a copy of inputURL and writes the signed bytes to a fresh file with write()
     // and rename. Loading the file that zsign wrote through its shared writable mmap
     // can kill the app, so the loaded file is always the freshly written copy.
@@ -234,8 +263,72 @@ final class ZSigner {
         try fm.copyItem(at: inputURL, to: work)
         defer { try? fm.removeItem(at: work) }
 
+        try runZSign(on: work, identifier: identifier, identity: identity, profile: profile)
+        let signedData = try Data(contentsOf: work)
+        try writeFreshFile(at: temp, data: signedData)
+
+        let renameResult = temp.path.withCString { fromC in
+            output.path.withCString { toC in
+                rename(fromC, toC)
+            }
+        }
+        if renameResult != 0 {
+            let code = errno
+            try? fm.removeItem(at: temp)
+            throw ZSignError(message: "Could not move the signed file into place (errno \(code)).")
+        }
+        return output
+    }
+
+    // Signs inputURL and replaces targetURL with the signed bytes, keeping the
+    // target file's permissions. The new file is written fresh and renamed over
+    // the target so a failed signing never damages the installed file.
+    func signInPlace(inputURL: URL, targetURL: URL, identifier: String) throws -> URL {
+        guard let identity = loadIdentity() else {
+            throw ZSignError(message: "No signing certificate is imported in KTerm.")
+        }
+        let profile = try embeddedProfileData()
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("KTermSign-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+        let work = workDir.appendingPathComponent("work.dylib")
+        do {
+            try fm.copyItem(at: inputURL, to: work)
+        } catch {
+            throw ZSignError(message: "Could not copy the file to sign: \(error.localizedDescription)")
+        }
+        try runZSign(on: work, identifier: identifier, identity: identity, profile: profile)
+        let signedData = try Data(contentsOf: work)
+
+        let existingPermissions: Int
+        if let attributes = try? fm.attributesOfItem(atPath: targetURL.path),
+           let number = attributes[.posixPermissions] as? NSNumber {
+            existingPermissions = number.intValue
+        } else {
+            existingPermissions = 0o755
+        }
+        let permissions = mode_t(existingPermissions & 0o7777)
+        let temp = targetURL.deletingLastPathComponent()
+            .appendingPathComponent(".kterm-sign-\(UUID().uuidString)")
+        try writeFreshFile(at: temp, data: signedData, permissions: permissions)
+
+        let renameResult = temp.path.withCString { fromC in
+            targetURL.path.withCString { toC in
+                rename(fromC, toC)
+            }
+        }
+        if renameResult != 0 {
+            let code = errno
+            try? fm.removeItem(at: temp)
+            throw ZSignError(message: "Could not move the signed file into place (errno \(code)).")
+        }
+        return targetURL
+    }
+
+    private func runZSign(on path: URL, identifier: String, identity: StoredIdentity, profile: Data) throws {
         var err = [CChar](repeating: 0, count: 2048)
-        let rc: Int32 = work.path.withCString { pathC in
+        let rc: Int32 = path.path.withCString { pathC in
             identifier.withCString { idC in
                 identity.p12.withUnsafeBytes { p12Raw in
                     profile.withUnsafeBytes { profileRaw in
@@ -255,23 +348,8 @@ final class ZSigner {
         }
         if rc != 0 {
             let message = String(cString: err)
-            throw ZSignError(message: message.isEmpty ? "zsign could not sign the dylib." : message)
+            throw ZSignError(message: message.isEmpty ? "zsign could not sign the file." : message)
         }
-
-        let signedData = try Data(contentsOf: work)
-        try writeFreshFile(at: temp, data: signedData)
-
-        let renameResult = temp.path.withCString { fromC in
-            output.path.withCString { toC in
-                rename(fromC, toC)
-            }
-        }
-        if renameResult != 0 {
-            let code = errno
-            try? fm.removeItem(at: temp)
-            throw ZSignError(message: "Could not move the signed file into place (errno \(code)).")
-        }
-        return output
     }
 
     // Signs bytes of an installed library or other dylib and returns the signed bytes.
@@ -296,10 +374,16 @@ final class ZSigner {
         }
     }
 
-    private func writeFreshFile(at url: URL, data: Data) throws {
-        let fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+    private func writeFreshFile(at url: URL, data: Data, permissions: mode_t = 0o644) throws {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, permissions)
         guard fd >= 0 else {
             throw ZSignError(message: "Could not create the signed file (errno \(errno)).")
+        }
+        if fchmod(fd, permissions) != 0 {
+            let code = errno
+            close(fd)
+            try? FileManager.default.removeItem(at: url)
+            throw ZSignError(message: "Could not set the signed file permissions (errno \(code)).")
         }
         var offset = 0
         let ok: Bool = data.withUnsafeBytes { raw in
