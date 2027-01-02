@@ -40,6 +40,10 @@ private func kterm_open_output_pty(
 @_silgen_name("kterm_set_pty_size")
 private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
+@_silgen_name("kterm_rebind_program_exit")
+@discardableResult
+private func kterm_rebind_program_exit(_ imageHeader: UnsafeRawPointer?) -> Int32
+
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
 
@@ -379,11 +383,58 @@ private func sleepWhileNotStopped(seconds: Double, stop: StopFlag) {
     }
 }
 
+enum TerminalArrowDirection {
+    case up
+    case down
+    case left
+    case right
+}
+
+// Saves the variables a program changes and puts them back afterwards.
+private final class EnvironmentGuard {
+    private var saved: [String: String] = [:]
+    private var wasAbsent = Set<String>()
+    private var touched = Set<String>()
+
+    private func remember(_ key: String) {
+        guard touched.insert(key).inserted else { return }
+        if let value = getenv(key) {
+            saved[key] = String(cString: value)
+        } else {
+            wasAbsent.insert(key)
+        }
+    }
+
+    func set(_ key: String, _ value: String) {
+        remember(key)
+        value.withCString { _ = setenv(key, $0, 1) }
+    }
+
+    func remove(_ key: String) {
+        remember(key)
+        unsetenv(key)
+    }
+
+    func restore() {
+        for (key, value) in saved {
+            value.withCString { _ = setenv(key, $0, 1) }
+        }
+        for key in wasAbsent {
+            unsetenv(key)
+        }
+        saved.removeAll()
+        wasAbsent.removeAll()
+        touched.removeAll()
+    }
+}
+
 final class ConsoleModel {
     var onAppend: ((String, TerminalOutputStyle) -> Void)?
     var onClear: (() -> Void)?
     var onRunningChange: ((Bool) -> Void)?
     var onPromptChange: (() -> Void)?
+    var onInteractiveChange: ((Bool) -> Void)?
+    var onScreenUpdate: ((TerminalEmulator) -> Void)?
 
     private(set) var isRunning = false {
         didSet { onPromptChange?() }
@@ -407,6 +458,9 @@ final class ConsoleModel {
     private var lookupActive = false
     private var kmBusy = false
     private var ipaBusy = false
+    private var interactiveEmulator: TerminalEmulator?
+    private var interactiveProgramActive = false
+    private var pendingScreenRender = false
 
     var promptText: String {
         if ccStop != nil { return "cc> " }
@@ -428,6 +482,10 @@ final class ConsoleModel {
         isRunning && pingStop == nil && session != nil
     }
 
+    var isInteractiveProgramRunning: Bool {
+        isRunning && interactiveProgramActive
+    }
+
     func setTerminalSize(columns: Int, rows: Int) {
         let clampedColumns = max(1, columns)
         let clampedRows = max(1, rows)
@@ -437,6 +495,10 @@ final class ConsoleModel {
         let activeSession = session
         terminalSizeLock.unlock()
         activeSession?.updateWindowSize(rows: clampedRows, columns: clampedColumns)
+        if let emulator = interactiveEmulator {
+            emulator.resize(rows: clampedRows, columns: clampedColumns)
+            scheduleInteractiveRender()
+        }
     }
 
     private func currentTerminalSize() -> (columns: Int, rows: Int) {
@@ -453,6 +515,69 @@ final class ConsoleModel {
         text += "Put arm64 programs in Documents/bin, or compile C with cc (Files app > On My iPhone > KTerm).\n\n"
         emit(text)
         onPromptChange?()
+    }
+
+    // Runs output through a screen buffer once a program emits escape
+    // sequences. When it enters the alternate screen (vim, nano), the view
+    // switches to the screen buffer and starts forwarding raw keys.
+    private func handleProgramOutput(_ text: String) {
+        if let emulator = interactiveEmulator {
+            emulator.feed(text)
+            if let response = emulator.takeResponses() {
+                session?.writeStdin(response)
+            }
+            if interactiveProgramActive {
+                scheduleInteractiveRender()
+                return
+            }
+            if emulator.usingAlternateScreen {
+                interactiveProgramActive = true
+                onInteractiveChange?(true)
+                scheduleInteractiveRender()
+                return
+            }
+            appendOutput(text)
+            return
+        }
+        if text.contains("\u{1b}") {
+            let size = currentTerminalSize()
+            let emulator = TerminalEmulator(rows: size.rows, columns: size.columns)
+            interactiveEmulator = emulator
+            emulator.feed(text)
+            if let response = emulator.takeResponses() {
+                session?.writeStdin(response)
+            }
+            if emulator.usingAlternateScreen {
+                interactiveProgramActive = true
+                onInteractiveChange?(true)
+                scheduleInteractiveRender()
+                return
+            }
+            appendOutput(text)
+            return
+        }
+        appendOutput(text)
+    }
+
+    private func scheduleInteractiveRender() {
+        guard !pendingScreenRender else { return }
+        pendingScreenRender = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingScreenRender = false
+            if let emulator = self.interactiveEmulator {
+                self.onScreenUpdate?(emulator)
+            }
+        }
+    }
+
+    private func endInteractiveMode() {
+        let wasInteractive = interactiveProgramActive
+        interactiveProgramActive = false
+        interactiveEmulator = nil
+        if wasInteractive {
+            onInteractiveChange?(false)
+        }
     }
 
     func submit(_ rawLine: String) {
@@ -512,6 +637,36 @@ final class ConsoleModel {
         }
         let command = commandWord.lowercased()
         let rest = Array(tokens.dropFirst())
+
+        // A real executable in Documents/bin takes priority over a built-in or
+        // KTerm's own stand-in command with the same name.
+        if !commandWord.contains("/"), let programURL = shell.executableURL(forCommand: commandWord) {
+            var arguments: [String] = []
+            var hasPipe = false
+            var hasRedirect = false
+            for token in rest {
+                switch token {
+                case .word(let word):
+                    if word.hasPrefix("\u{1F}KTERM_PIPE") {
+                        hasPipe = true
+                    } else {
+                        arguments.append(word)
+                    }
+                case .redirect(_):
+                    hasRedirect = true
+                }
+            }
+            if hasPipe {
+                emitErrorLine("\(commandWord): pipes work only between KTerm built-ins.")
+                return
+            }
+            if hasRedirect {
+                emitErrorLine("\(commandWord): redirect (>) is not supported here.")
+                return
+            }
+            startProgram(url: programURL, argv: [commandWord] + arguments)
+            return
+        }
 
         switch command {
         case "help":
@@ -576,6 +731,39 @@ final class ConsoleModel {
     func sendControlByte(_ byte: UInt8) {
         guard isProgramRunning, let current = session else { return }
         current.writeStdin(String(decoding: [byte], as: UTF8.self))
+    }
+
+    func sendText(_ text: String) {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin(text)
+    }
+
+    func sendReturn() {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin("\r")
+    }
+
+    func sendBackspace() {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin("\u{7f}")
+    }
+
+    func sendTabKey() {
+        guard isProgramRunning, let current = session else { return }
+        current.writeStdin("\t")
+    }
+
+    func sendArrowKey(_ direction: TerminalArrowDirection) {
+        guard isProgramRunning, let current = session else { return }
+        let letter: String
+        switch direction {
+        case .up: letter = "A"
+        case .down: letter = "B"
+        case .right: letter = "C"
+        case .left: letter = "D"
+        }
+        let prefix = interactiveEmulator?.applicationCursorKeys == true ? "\u{1b}O" : "\u{1b}["
+        current.writeStdin(prefix + letter)
     }
 
     func showSystemLine(_ text: String) {
@@ -726,8 +914,9 @@ final class ConsoleModel {
           which <command>...
                         say if a command is a built-in
           history       show the command history
-          edit <file>   open the text editor (nano <file> also works)
+          edit <file>   open the built-in text editor (nano <file> also works)
                         Save: Save key or Ctrl-S. Quit: Ctrl-X or Esc.
+                        A real nano or vim from km runs instead when installed.
           curl <url> [-o <name>]
           wget <url> [-o <name>]
                         download an https file into the current folder;
@@ -738,11 +927,13 @@ final class ConsoleModel {
                         look up the IP address of a host name
           host <host>   same as nslookup
           ./name [args] run a program file in the current folder
-          <name> [args] run a program from Documents/bin when a file with that name exists
+          <name> [args] run a program from Documents/bin when a file with that name exists;
+                        it takes priority over the built-in command with the same name
           ./game.ipa    run an .ipa app from the current folder
           game.ipa      run Documents/Apps/game.ipa (game also works)
           km <command>  package manager: update, search, info, add, del, list, repo
-                        km add installs into Documents/bin so the bare name runs
+                        km add installs a package and its dependencies into
+                        Documents/bin and Documents/lib so the bare name runs
           run <name>    load <current folder>/<name>.dylib and call \(entrySymbolName)
           probe         copy the bundled clang-built probe dylib here and run it with the same signer
           cc <file.c> [-o name]
@@ -838,9 +1029,22 @@ final class ConsoleModel {
         onPromptChange?()
         let docs = shell.documentsURL
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            Km.execute(arguments: words, documentsURL: docs, emit: { [weak self] line, isError in
-                self?.emit(line + "\n", style: isError ? .error : .normal)
-            })
+            Km.execute(
+                arguments: words,
+                documentsURL: docs,
+                emit: { [weak self] line, isError in
+                    self?.emit(line + "\n", style: isError ? .error : .normal)
+                },
+                signLibrary: { data, fileName in
+                    let signer = ZSigner.shared
+                    guard signer.hasIdentity() else { return data }
+                    return try signer.signData(
+                        data,
+                        fileName: fileName,
+                        identifier: Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+                    )
+                }
+            )
             DispatchQueue.main.async {
                 self?.kmBusy = false
                 self?.onPromptChange?()
@@ -1419,11 +1623,70 @@ final class ConsoleModel {
         runStarting = true
         isRunning = true
         session = nil
+        interactiveProgramActive = false
+        interactiveEmulator = nil
         onRunningChange?(true)
         let path = url.path
+        let docs = shell.documentsURL
+        let binPath = docs.appendingPathComponent("bin", isDirectory: true).standardizedFileURL.path
+        let standardized = url.standardizedFileURL.path
+        let installedTool = standardized == binPath || standardized.hasPrefix(binPath + "/")
+        let workingDirectory = shell.currentDirectory.path
 
         Thread.detachNewThread { [weak self] in
-            self?.runProgramOnBackground(originalPath: path, fileName: fileName, argv: argv)
+            self?.runProgramOnBackground(
+                originalPath: path,
+                fileName: fileName,
+                argv: argv,
+                documentsPath: docs.path,
+                workingDirectory: workingDirectory,
+                useBidirectionalPty: installedTool
+            )
+        }
+    }
+
+    private func configureProgramEnvironment(_ env: EnvironmentGuard, documents: URL, workingDirectory: String) {
+        let fm = FileManager.default
+        let binPath = documents.appendingPathComponent("bin", isDirectory: true).path
+        env.set("PATH", binPath + ":/usr/bin:/bin:/usr/sbin:/sbin")
+        env.set("HOME", documents.path)
+        env.set("PWD", workingDirectory)
+        env.set("TERM", "xterm-256color")
+        env.set("LANG", "en_US.UTF-8")
+        env.remove("NO_COLOR")
+
+        let terminfo = documents.appendingPathComponent("usr/share/terminfo", isDirectory: true).path
+        if fm.fileExists(atPath: terminfo) {
+            env.set("TERMINFO", terminfo)
+            env.set("TERMINFO_DIRS", terminfo + ":/usr/share/terminfo")
+        }
+
+        let vimRoot = documents.appendingPathComponent("usr/share/vim", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: vimRoot, includingPropertiesForKeys: nil) {
+            for url in items.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
+                if url.lastPathComponent.lowercased().hasPrefix("vim"),
+                   fm.fileExists(atPath: url.appendingPathComponent("filetype.vim").path) {
+                    env.set("VIM", vimRoot.path)
+                    env.set("VIMRUNTIME", url.path)
+                    break
+                }
+            }
+        }
+
+        let certFile = documents.appendingPathComponent("etc/ssl/cert.pem").path
+        let certsDir = documents.appendingPathComponent("etc/ssl/certs", isDirectory: true).path
+        if fm.fileExists(atPath: certFile) {
+            env.set("SSL_CERT_FILE", certFile)
+            env.set("CURL_CA_BUNDLE", certFile)
+        } else {
+            let bundle = documents.appendingPathComponent("etc/ssl/certs/cacert.pem").path
+            if fm.fileExists(atPath: bundle) {
+                env.set("SSL_CERT_FILE", bundle)
+                env.set("CURL_CA_BUNDLE", bundle)
+            }
+        }
+        if fm.fileExists(atPath: certsDir) {
+            env.set("SSL_CERT_DIR", certsDir)
         }
     }
 
@@ -1472,8 +1735,19 @@ final class ConsoleModel {
         return nil
     }
 
-    private func runProgramOnBackground(originalPath: String, fileName: String, argv: [String]) {
+    private func runProgramOnBackground(
+        originalPath: String,
+        fileName: String,
+        argv: [String],
+        documentsPath: String,
+        workingDirectory: String,
+        useBidirectionalPty: Bool
+    ) {
         let fm = FileManager.default
+        let docs = URL(fileURLWithPath: documentsPath)
+        let envGuard = EnvironmentGuard()
+        configureProgramEnvironment(envGuard, documents: docs, workingDirectory: workingDirectory)
+        defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)
         var loadPath = originalPath
         var patchedURL: URL?
@@ -1504,10 +1778,12 @@ final class ConsoleModel {
                 let patchDir = fm.temporaryDirectory.appendingPathComponent("KTermPrograms", isDirectory: true)
                 try fm.createDirectory(at: patchDir, withIntermediateDirectories: true)
                 let patched = patchDir.appendingPathComponent("\(UUID().uuidString)-\(fileName)")
+                let libraryDirectory = docs.appendingPathComponent("lib", isDirectory: true).path
                 entryOffset = try MachOProgram.patchExecutable(
                     inputURL: originalURL,
                     outputURL: patched,
-                    installName: fileName
+                    installName: fileName,
+                    libraryDirectory: fm.fileExists(atPath: libraryDirectory) ? libraryDirectory : nil
                 )
                 patchedURL = patched
                 inputURL = patched
@@ -1558,6 +1834,14 @@ final class ConsoleModel {
             return
         }
 
+        let loadedCount = _dyld_image_count()
+        if imageCountBefore < loadedCount {
+            for index in imageCountBefore..<loadedCount {
+                if let header = _dyld_get_image_header(index) {
+                    kterm_rebind_program_exit(UnsafeRawPointer(header))
+                }
+            }
+        }
         let entry: EntryFunction
         if loadedAsExecutable {
             guard let offset = entryOffset,
@@ -1585,33 +1869,54 @@ final class ConsoleModel {
             entry = unsafeBitCast(symbol, to: EntryFunction.self)
         }
 
-        guard let stdinPipe = makePipe() else {
-            let err = errno
-            dlclose(handle)
-            DispatchQueue.main.async {
-                self.appendLine("Could not create a stdin pipe for the program (errno \(err)).")
-                self.finishRun()
-            }
-            return
-        }
-
+        let terminalSize = self.currentTerminalSize()
         var outputRead: Int32 = -1
         var outputWrite: Int32 = -1
-        let terminalSize = self.currentTerminalSize()
-        if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
-            if let fallback = makePipe() {
-                outputRead = fallback.read
-                outputWrite = fallback.write
+        var stdinRead: Int32 = -1
+        var stdinWrite: Int32 = -1
+        var usingBidirectionalPty = false
+        var inputMaster: Int32 = -1
+
+        if useBidirectionalPty,
+           kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) == 0 {
+            inputMaster = dup(outputRead)
+            if inputMaster >= 0 {
+                usingBidirectionalPty = true
             } else {
+                close(outputRead)
+                close(outputWrite)
+                outputRead = -1
+                outputWrite = -1
+            }
+        }
+
+        if !usingBidirectionalPty {
+            guard let stdinPipe = makePipe() else {
                 let err = errno
-                close(stdinPipe.read)
-                close(stdinPipe.write)
                 dlclose(handle)
                 DispatchQueue.main.async {
-                    self.appendLine("Could not create an output terminal for the program (errno \(err)).")
+                    self.appendLine("Could not create a stdin pipe for the program (errno \(err)).")
                     self.finishRun()
                 }
                 return
+            }
+            stdinRead = stdinPipe.read
+            stdinWrite = stdinPipe.write
+            if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
+                if let fallback = makePipe() {
+                    outputRead = fallback.read
+                    outputWrite = fallback.write
+                } else {
+                    let err = errno
+                    close(stdinPipe.read)
+                    close(stdinPipe.write)
+                    dlclose(handle)
+                    DispatchQueue.main.async {
+                        self.appendLine("Could not create an output terminal for the program (errno \(err)).")
+                        self.finishRun()
+                    }
+                    return
+                }
             }
         }
 
@@ -1630,8 +1935,9 @@ final class ConsoleModel {
 
         guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
             restoreFileDescriptors()
-            close(stdinPipe.read)
-            close(stdinPipe.write)
+            if stdinRead >= 0 { close(stdinRead) }
+            if stdinWrite >= 0 { close(stdinWrite) }
+            if inputMaster >= 0 { close(inputMaster) }
             close(outputRead)
             close(outputWrite)
             dlclose(handle)
@@ -1642,15 +1948,26 @@ final class ConsoleModel {
             return
         }
 
-        dup2(stdinPipe.read, 0)
-        close(stdinPipe.read)
-        dup2(outputWrite, 1)
-        dup2(outputWrite, 2)
-        close(outputWrite)
+        if usingBidirectionalPty {
+            dup2(outputWrite, 0)
+            dup2(outputWrite, 1)
+            dup2(outputWrite, 2)
+            close(outputWrite)
+            // stdin and stdout are the same terminal; input goes to the master side.
+        } else {
+            dup2(stdinRead, 0)
+            close(stdinRead)
+            dup2(outputWrite, 1)
+            dup2(outputWrite, 2)
+            close(outputWrite)
+        }
         setvbuf(stdout, nil, _IONBF, 0)
         setvbuf(stderr, nil, _IONBF, 0)
 
-        let current = Session(stdinWrite: stdinPipe.write, stdoutRead: outputRead)
+        let current = Session(
+            stdinWrite: usingBidirectionalPty ? inputMaster : stdinWrite,
+            stdoutRead: outputRead
+        )
 
         DispatchQueue.main.sync {
             self.session = current
@@ -1664,15 +1981,20 @@ final class ConsoleModel {
         }
 
         current.startReader { [weak self] text in
-            self?.appendOutput(text)
+            self?.handleProgramOutput(text)
         }
 
         let args = argv.isEmpty ? [fileName] : argv
         var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cArgs.append(nil)
 
+        let previousDirectory = FileManager.default.currentDirectoryPath
+        let changedDirectory = fm.changeCurrentDirectoryPath(workingDirectory)
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+        if changedDirectory {
+            fm.changeCurrentDirectoryPath(previousDirectory)
+        }
 
         for pointer in cArgs {
             if let pointer = pointer {
@@ -1691,6 +2013,7 @@ final class ConsoleModel {
         dlclose(handle)
 
         DispatchQueue.main.async {
+            self.endInteractiveMode()
             self.appendLine("")
             if crashSignal == SIGINT {
                 self.appendLine("[Program stopped by Ctrl-C]")
@@ -1748,6 +2071,7 @@ final class ConsoleModel {
             }
         }
 
+        let legacyImageCountBefore = _dyld_image_count()
         guard let handle = dlopen(loadPath, RTLD_NOW | RTLD_LOCAL) else {
             let message = dlerrorText()
             DispatchQueue.main.async {
@@ -1756,7 +2080,14 @@ final class ConsoleModel {
             }
             return
         }
-
+        let legacyImageCountAfter = _dyld_image_count()
+        if legacyImageCountBefore < legacyImageCountAfter {
+            for index in legacyImageCountBefore..<legacyImageCountAfter {
+                if let header = _dyld_get_image_header(index) {
+                    kterm_rebind_program_exit(UnsafeRawPointer(header))
+                }
+            }
+        }
         guard let symbol = dlsym(handle, entrySymbolName) else {
             let message = dlerrorText()
             dlclose(handle)
@@ -1868,6 +2199,7 @@ final class ConsoleModel {
     }
 
     private func finishRun() {
+        endInteractiveMode()
         kterm_clear_pending_interrupt()
         runStarting = false
         session?.closeStdinIfNeeded()

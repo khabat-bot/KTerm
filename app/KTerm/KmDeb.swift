@@ -7,8 +7,22 @@ struct KmDebPayload {
         let data: Data
     }
 
+    struct Entry {
+        enum Kind {
+            case regular
+            case symlink
+        }
+
+        let path: String
+        let kind: Kind
+        let data: Data?
+        let symlinkTarget: String?
+        let mode: UInt16
+    }
+
     let executable: FilePayload?
     let libraries: [FilePayload]
+    let entries: [Entry]
 }
 
 enum KmDebError: LocalizedError {
@@ -40,6 +54,10 @@ private func karchive_entry_pathname(_ entry: OpaquePointer) -> UnsafePointer<CC
 private func karchive_entry_size(_ entry: OpaquePointer) -> Int64
 @_silgen_name("archive_entry_filetype")
 private func karchive_entry_filetype(_ entry: OpaquePointer) -> UInt16
+@_silgen_name("archive_entry_symlink")
+private func karchive_entry_symlink(_ entry: OpaquePointer) -> UnsafePointer<CChar>?
+@_silgen_name("archive_entry_perm")
+private func karchive_entry_perm(_ entry: OpaquePointer) -> UInt16
 @_silgen_name("archive_read_data")
 private func karchive_read_data(_ archive: OpaquePointer, _ buffer: UnsafeMutableRawPointer?, _ size: Int) -> Int
 @_silgen_name("archive_read_free")
@@ -65,12 +83,24 @@ enum KmDeb {
     private static let archiveOK: Int32 = 0
     private static let archiveEOF: Int32 = 1
     private static let regularFileType: UInt16 = 0o100000
+    private static let symlinkFileType: UInt16 = 0o120000
+
+    private static func shouldSkip(_ path: String) -> Bool {
+        var relative = path
+        if relative.hasPrefix("var/jb/") {
+            relative.removeFirst("var/jb/".count)
+        }
+        return relative.hasPrefix("usr/share/doc/")
+            || relative.hasPrefix("usr/share/man/")
+            || relative.hasPrefix("usr/share/locale/")
+    }
 
     static func extract(debData: Data, expectedNames: [String]) throws -> KmDebPayload {
         let tarData = try dataArchive(from: debData)
         let expected = Set(expectedNames.map { $0.lowercased() })
         var executableCandidates: [(score: Int, payload: KmDebPayload.FilePayload)] = []
         var libraries: [KmDebPayload.FilePayload] = []
+        var entries: [KmDebPayload.Entry] = []
 
         try tarData.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else {
@@ -100,6 +130,27 @@ enum KmDeb {
                 }
                 let path = normalizePath(String(cString: pathC))
                 let type = karchive_entry_filetype(entry)
+                let mode = karchive_entry_perm(entry)
+                guard !shouldSkip(path) else {
+                    continue
+                }
+
+                if type == symlinkFileType {
+                    if let targetC = karchive_entry_symlink(entry) {
+                        let target = String(cString: targetC)
+                        if !target.isEmpty {
+                            entries.append(KmDebPayload.Entry(
+                                path: path,
+                                kind: .symlink,
+                                data: nil,
+                                symlinkTarget: target,
+                                mode: mode
+                            ))
+                        }
+                    }
+                    continue
+                }
+
                 let size = karchive_entry_size(entry)
                 guard type == regularFileType, size > 0, size <= Int64(maxEntrySize) else {
                     continue
@@ -111,26 +162,29 @@ enum KmDeb {
                 }
                 let lowerName = baseName.lowercased()
                 let parentComponents = components.dropLast()
-                let inBin = parentComponents.contains("bin")
+                let parentDir = parentComponents.last ?? ""
+                let inBinDir = parentDir == "bin" || parentDir == "sbin"
                 let inLib = parentComponents.contains("lib")
                 let looksLikeLibrary = inLib && lowerName.hasSuffix(".dylib")
-                guard inBin || expected.contains(lowerName) || looksLikeLibrary else {
-                    continue
-                }
 
                 let data = try readEntryData(archive, expectedSize: Int(size))
+                entries.append(KmDebPayload.Entry(
+                    path: path,
+                    kind: .regular,
+                    data: data,
+                    symlinkTarget: nil,
+                    mode: mode
+                ))
                 if looksLikeLibrary && isMachO(data) {
                     libraries.append(KmDebPayload.FilePayload(path: path, name: baseName, data: data))
                 }
-                if let executableData = machOExecutableSlice(from: data) {
+                if inBinDir, let executableData = machOExecutableSlice(from: data) {
                     var score = 0
                     if expected.contains(lowerName) {
                         score += 100
                     }
-                    if inBin {
-                        score += 30
-                    }
-                    if parentComponents.last == "bin" && parentComponents.contains("usr") {
+                    score += 30
+                    if parentDir == "bin" && parentComponents.contains("usr") {
                         score += 5
                     }
                     executableCandidates.append((
@@ -144,17 +198,17 @@ enum KmDeb {
         let executable: KmDebPayload.FilePayload?
         if let best = executableCandidates.max(by: { left, right in
             if left.score != right.score { return left.score < right.score }
-            return left.payload.path > right.payload.path
+            return left.payload.path < right.payload.path
         }) {
             executable = best.payload
         } else {
             executable = nil
         }
 
-        if executable == nil && libraries.isEmpty {
-            throw KmDebError.message("no arm64 Mach-O executable found in the .deb")
+        if entries.isEmpty && executable == nil && libraries.isEmpty {
+            throw KmDebError.message("no files found in the .deb")
         }
-        return KmDebPayload(executable: executable, libraries: libraries)
+        return KmDebPayload(executable: executable, libraries: libraries, entries: entries)
     }
 
     static func dataArchive(from debData: Data) throws -> Data {

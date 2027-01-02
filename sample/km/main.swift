@@ -227,6 +227,33 @@ Name: badsha
 Filename: debs/badsha.deb
 SHA256: \(String(repeating: "0", count: 64))
 Description: Bad digest package
+
+Package: self.dep
+Architecture: iphoneos-arm64
+Version: 1.0
+Name: selfdep
+Depends: self.dep, firmware (>= 15.0)
+Filename: debs/dep.deb
+SHA256: \(depSHA)
+Description: Package that depends on itself
+
+Package: cyc.a
+Architecture: iphoneos-arm64
+Version: 1.0
+Name: cyca
+Depends: cyc.b
+Filename: debs/dep.deb
+SHA256: \(depSHA)
+Description: Dependency cycle A
+
+Package: cyc.b
+Architecture: iphoneos-arm64
+Version: 1.0
+Name: cycb
+Depends: cyc.a
+Filename: debs/dep.deb
+SHA256: \(depSHA)
+Description: Dependency cycle B
 """
 
 let repoBase = URL(string: "https://repo.example/root/")!
@@ -254,10 +281,20 @@ check(missingPlanFailed, "missing dependency is named")
 let depPlan = try! KmIndex.resolveInstallPlan(queries: ["needsdep"], packages: parsed, installed: [])
 check(depPlan.map { $0.package } == ["dep.pkg", "needs.dep"], "dependency installed before dependent")
 
+let selfPlan = try! KmIndex.resolveInstallPlan(queries: ["selfdep"], packages: parsed, installed: [])
+check(selfPlan.map { $0.package } == ["self.dep"], "self dependency resolves")
+
+let cyclePlan = try! KmIndex.resolveInstallPlan(queries: ["cyca"], packages: parsed, installed: [])
+check(Set(cyclePlan.map { $0.package }) == Set(["cyc.a", "cyc.b"]), "dependency cycle resolves")
+
 // Deb extraction from an ar + tar .deb.
 let payload = try! KmDeb.extract(debData: fastfetchDeb, expectedNames: ["fastfetch"])
 check(payload.executable?.name == "fastfetch", "extract executable name")
 check(payload.executable?.data == executable, "extract executable bytes")
+
+let rewritten = try! MachOProgram.patchedLoadCommandsData(executable, libraryDirectory: "/var/mobile/Documents/lib")
+check(rewritten.count == executable.count, "load command rewrite keeps file offsets")
+check(rewritten.range(of: Data("/var/mobile/Documents/lib".utf8)) != nil, "library rpath added")
 
 // Full command flow with a fake in-memory repository.
 let store = KmStore(documentsURL: docs)
@@ -331,6 +368,47 @@ check(!repoAdd.error, "km repo add succeeds")
 let repoList = runKm(["repo", "list"])
 checkContains(repoList.lines, "https://example.com/repo/", "km repo list")
 
+// Debian dists/ repository indexes (Procursus layout) work as well as a flat Packages file.
+let distsDocs = fm.temporaryDirectory.appendingPathComponent("km-dists-test-\(UUID().uuidString)", isDirectory: true)
+try! fm.createDirectory(at: distsDocs, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: distsDocs) }
+let distsStore = KmStore(documentsURL: distsDocs)
+try! distsStore.saveRepositories(["https://dists.example/"])
+let distsHTML = "<a href=\"../\">../</a><a href=\"3000/\">3000/</a>"
+let distsIndex = """
+Package: dists.tool
+Architecture: iphoneos-arm64
+Version: 1.0
+Name: diststool
+Filename: pool/main/dists.tool_1.0_iphoneos-arm64.deb
+SHA256: \(depSHA)
+Description: Tool from a dists repository
+"""
+let distsFetch: (URL) throws -> Data = { url in
+    switch url.absoluteString {
+    case "https://dists.example/Packages":
+        throw KmError.message("HTTP 404 Not Found")
+    case "https://dists.example/dists/":
+        return Data(distsHTML.utf8)
+    case "https://dists.example/dists/3000/Release":
+        return Data("Components: main\n".utf8)
+    case "https://dists.example/dists/3000/main/binary-iphoneos-arm64/Packages":
+        return Data(distsIndex.utf8)
+    default:
+        throw KmError.message("unexpected URL \(url.absoluteString)")
+    }
+}
+var distsLines: [String] = []
+var distsError = false
+Km.execute(arguments: ["update"], documentsURL: distsDocs, emit: { line, isError in
+    distsLines.append(line)
+    if isError { distsError = true }
+}, download: distsFetch)
+check(!distsError, "dists update succeeds: \(distsLines)")
+checkContains(distsLines, "dists/3000", "dists update source")
+let distsPackages = try! distsStore.loadPackages()
+check(KmIndex.findPackage("diststool", in: distsPackages)?.package == "dists.tool", "dists package indexed")
+
 // Optional: test an actual fastfetch .deb passed by CI.
 if CommandLine.arguments.count > 1 {
     let debURL = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -346,7 +424,14 @@ if CommandLine.arguments.count > 1 {
     let tempBinary = tempDir.appendingPathComponent("fastfetch")
     let patchedBinary = tempDir.appendingPathComponent("fastfetch-patched")
     try! exe.data.write(to: tempBinary)
-    let entry = try! MachOProgram.patchExecutable(inputURL: tempBinary, outputURL: patchedBinary, installName: "fastfetch")
+    let entry = try! MachOProgram.patchExecutable(
+        inputURL: tempBinary,
+        outputURL: patchedBinary,
+        installName: "fastfetch",
+        libraryDirectory: "/var/mobile/Documents/lib"
+    )
+    let patchedData = try! Data(contentsOf: patchedBinary)
+    check(patchedData.range(of: Data("/var/mobile/Documents/lib".utf8)) != nil, "real fastfetch gets the library rpath")
     let patchedInfo = try! MachOProgram.inspect(url: patchedBinary)
     check(patchedInfo.isDylib && patchedInfo.entryOffset == entry && entry > 0, "real fastfetch patches into a dylib with LC_MAIN")
     print("real fastfetch deb test passed: entryoff \(entry)")
