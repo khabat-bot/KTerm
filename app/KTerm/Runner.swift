@@ -134,6 +134,20 @@ private final class Session {
     private var stdoutFd: Int32
     let drained = DispatchSemaphore(value: 0)
 
+    private let outputLock = NSLock()
+    private var pendingOutputChunks: [String] = []
+    private var pendingOutputBytes = 0
+    private var outputFlushScheduled = false
+    private var outputFlushing = false
+    private var outputOverflowed = false
+    private var outputHandler: ((String) -> Void)?
+    // Keep the main thread out of runaway output. Output that arrives faster
+    // than the screen can draw is trimmed to the newest part, and flushes are
+    // rate limited while overflowing so touches (like Ctrl-C) stay responsive.
+    private let maxPendingOutputBytes = 256 * 1024
+    private let floodOutputCharacters = 1024
+    private let floodFlushDelay = 0.05
+
     init(stdinWrite: Int32, stdoutRead: Int32) {
         self.stdinFd = stdinWrite
         self.stdoutFd = stdoutRead
@@ -166,6 +180,9 @@ private final class Session {
     }
 
     func startReader(onText: @escaping (String) -> Void) {
+        outputLock.lock()
+        outputHandler = onText
+        outputLock.unlock()
         Thread.detachNewThread { [self] in
             var buffer = [UInt8](repeating: 0, count: 4096)
             var pending: [UInt8] = []
@@ -176,9 +193,7 @@ private final class Session {
                     let split = splitIncompleteUTF8(pending)
                     pending = split.rest
                     if !split.text.isEmpty {
-                        DispatchQueue.main.async {
-                            onText(split.text)
-                        }
+                        enqueueOutput(split.text)
                     }
                 } else if count < 0 && errno == EINTR {
                     continue
@@ -189,11 +204,10 @@ private final class Session {
             if !pending.isEmpty {
                 let text = String(decoding: pending, as: UTF8.self)
                 if !text.isEmpty {
-                    DispatchQueue.main.async {
-                        onText(text)
-                    }
+                    enqueueOutput(text)
                 }
             }
+            flushPendingOutputBeforeDrain()
             lock.lock()
             if stdoutFd >= 0 {
                 close(stdoutFd)
@@ -201,6 +215,85 @@ private final class Session {
             }
             lock.unlock()
             drained.signal()
+        }
+    }
+
+    private func enqueueOutput(_ text: String) {
+        guard !text.isEmpty else { return }
+        let bytes = text.utf8.count
+        var shouldSchedule = false
+        outputLock.lock()
+        pendingOutputChunks.append(text)
+        pendingOutputBytes += bytes
+        while pendingOutputBytes > maxPendingOutputBytes && pendingOutputChunks.count > 1 {
+            let removed = pendingOutputChunks.removeFirst()
+            pendingOutputBytes -= removed.utf8.count
+            outputOverflowed = true
+        }
+        if !outputFlushScheduled && !outputFlushing {
+            outputFlushScheduled = true
+            shouldSchedule = true
+        }
+        outputLock.unlock()
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                self?.flushOutput(immediate: false)
+            }
+        }
+    }
+
+    private func flushPendingOutputBeforeDrain() {
+        outputLock.lock()
+        let hasPending = !pendingOutputChunks.isEmpty
+        outputLock.unlock()
+        guard hasPending else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushOutput(immediate: true)
+        }
+    }
+
+    private func flushOutput(immediate: Bool) {
+        outputLock.lock()
+        if outputFlushing {
+            outputLock.unlock()
+            return
+        }
+        outputFlushing = true
+        outputFlushScheduled = false
+        let overflowed = outputOverflowed
+        outputOverflowed = false
+        var text = pendingOutputChunks.joined()
+        pendingOutputChunks.removeAll(keepingCapacity: true)
+        pendingOutputBytes = 0
+        if overflowed && !text.isEmpty {
+            text = String(text.suffix(floodOutputCharacters))
+        }
+        let handler = outputHandler
+        outputLock.unlock()
+
+        if !text.isEmpty {
+            handler?(text)
+        }
+
+        outputLock.lock()
+        outputFlushing = false
+        let hasMore = !pendingOutputChunks.isEmpty
+        let overflowNow = outputOverflowed
+        if hasMore && !outputFlushScheduled {
+            outputFlushScheduled = true
+            let delay = (overflowed || overflowNow) && !immediate ? floodFlushDelay : 0
+            outputLock.unlock()
+            if delay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            }
+        } else {
+            outputLock.unlock()
         }
     }
 }
@@ -1655,8 +1748,7 @@ final class ConsoleModel {
     private func configureProgramEnvironment(
         _ env: EnvironmentGuard,
         documents: URL,
-        workingDirectory: String,
-        programName: String
+        workingDirectory: String
     ) {
         let fm = FileManager.default
         let binPath = documents.appendingPathComponent("bin", isDirectory: true).path
@@ -1666,12 +1758,10 @@ final class ConsoleModel {
         env.set("TERM", "xterm-256color")
         env.set("LANG", "en_US.UTF-8")
         env.remove("NO_COLOR")
-        // coreutils pwd defaults to -P, which walks above KTerm's container
-        // where the iOS sandbox denies opendir(".."). POSIXLY_CORRECT makes
-        // plain pwd use the logical PWD that KTerm already sets.
-        if programName == "pwd" {
-            env.set("POSIXLY_CORRECT", "1")
-        }
+        // GNU tools default to physical paths and walk parent directories,
+        // which iOS does not permit above the app container. POSIX mode uses
+        // the logical PWD above for every program instead of special-casing names.
+        env.set("POSIXLY_CORRECT", "1")
 
         let terminfo = documents.appendingPathComponent("usr/share/terminfo", isDirectory: true).path
         if fm.fileExists(atPath: terminfo) {
@@ -1767,8 +1857,7 @@ final class ConsoleModel {
         configureProgramEnvironment(
             envGuard,
             documents: docs,
-            workingDirectory: workingDirectory,
-            programName: fileName
+            workingDirectory: workingDirectory
         )
         defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)

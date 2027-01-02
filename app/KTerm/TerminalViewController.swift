@@ -453,7 +453,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var pendingStyleRange: NSRange?
     private var lastCursorOffset = 0
 
-    private let maxOutputChars = 1_500_000
+    private let maxOutputChars = 100_000
     private let maxInputUnits = 8_000
     private var stickToBottom = true
     private var scrollScheduled = false
@@ -2635,7 +2635,13 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if style != .normal {
             ansiRenderer.reset()
         }
-        let attributed = attributedOutput(text, style: style)
+        let boundedText: String
+        if text.utf16.count > maxOutputChars {
+            boundedText = String(text.suffix(maxOutputChars / 2))
+        } else {
+            boundedText = text
+        }
+        let attributed = attributedOutput(boundedText, style: style)
         guard attributed.length > 0 else { return }
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
@@ -2682,7 +2688,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private func trimOutputIfNeeded() {
         guard !hasActiveSelection else { return }
         guard committedLength > maxOutputChars else { return }
-        let target = maxOutputChars * 2 / 3
+        let target = maxOutputChars / 2
         let dropCount = committedLength - target
         let ns = textView.textStorage.string as NSString
         let searchRange = NSRange(location: 0, length: min(dropCount, ns.length))

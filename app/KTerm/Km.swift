@@ -1260,10 +1260,14 @@ enum Km {
                 if commandNames.contains(targetName) || fm.fileExists(atPath: targetURL.path) {
                     let relative = "bin/\(linkName)"
                     let linkURL = destinationURL(for: relative)
-                    if fm.fileExists(atPath: linkURL.path) { continue }
-                    try createLink(at: linkURL, to: targetName)
+                    let existingTarget = try? fm.destinationOfSymbolicLink(atPath: linkURL.path)
+                    if existingTarget != targetName {
+                        try createLink(at: linkURL, to: targetName)
+                    }
                     record(relative)
-                    commandNames.append(linkName)
+                    if !commandNames.contains(linkName) {
+                        commandNames.append(linkName)
+                    }
                 }
             } else if libraryFilePath(linkComponents) {
                 let targetComponents = symlinkTargetComponents(linkPath: link.path, target: link.target)

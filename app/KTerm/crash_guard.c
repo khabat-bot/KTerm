@@ -213,9 +213,55 @@ static int kterm_program_tcgetattr(int fd, struct termios *termiosPointer) {
             return -1;
         }
         memset(termiosPointer, 0, sizeof(*termiosPointer));
+        memset(termiosPointer->c_cc, 0xFF, sizeof(termiosPointer->c_cc));
         termiosPointer->c_cflag = CS8 | CREAD | CLOCAL;
+#ifdef VEOF
+        termiosPointer->c_cc[VEOF] = 0x04;
+#endif
+#ifdef VERASE
+        /* Match the DEL byte KTerm sends for the keyboard delete key and the
+         * default erase character of a Darwin pty. */
+        termiosPointer->c_cc[VERASE] = 0x7F;
+#endif
+#ifdef VWERASE
+        termiosPointer->c_cc[VWERASE] = 0x17;
+#endif
+#ifdef VKILL
+        termiosPointer->c_cc[VKILL] = 0x15;
+#endif
+#ifdef VREPRINT
+        termiosPointer->c_cc[VREPRINT] = 0x12;
+#endif
+#ifdef VINTR
+        termiosPointer->c_cc[VINTR] = 0x03;
+#endif
+#ifdef VQUIT
+        termiosPointer->c_cc[VQUIT] = 0x1C;
+#endif
+#ifdef VSUSP
+        termiosPointer->c_cc[VSUSP] = 0x1A;
+#endif
+#ifdef VSTART
+        termiosPointer->c_cc[VSTART] = 0x11;
+#endif
+#ifdef VSTOP
+        termiosPointer->c_cc[VSTOP] = 0x13;
+#endif
+#ifdef VLNEXT
+        termiosPointer->c_cc[VLNEXT] = 0x16;
+#endif
+#ifdef VDISCARD
+        termiosPointer->c_cc[VDISCARD] = 0x0F;
+#endif
+#ifdef VSTATUS
+        termiosPointer->c_cc[VSTATUS] = 0x14;
+#endif
+#ifdef VMIN
         termiosPointer->c_cc[VMIN] = 1;
+#endif
+#ifdef VTIME
         termiosPointer->c_cc[VTIME] = 0;
+#endif
         return 0;
     }
     if (g_real_tcgetattr == NULL) {
