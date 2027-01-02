@@ -357,10 +357,8 @@ enum MachOProgram {
             let name = string(bytes, item.offset + 8, length: 16)
             if name == "__PAGEZERO" { continue }
             let vmsize = readU64(bytes, item.offset + 32)
-            let filesize = readU64(bytes, item.offset + 48)
             let nsects = Int(readU32(bytes, item.offset + 64))
             if vmsize != alignUp(vmsize, pageSize) { return true }
-            if name != "__LINKEDIT", filesize > 0, filesize != alignUp(filesize, pageSize) { return true }
             if name != "__LINKEDIT" {
                 let maxSections = max(0, (item.size - segmentCommandSize) / sectionSize)
                 for index in 0..<min(nsects, maxSections) {
