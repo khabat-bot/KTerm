@@ -2700,7 +2700,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let dropCount = committedLength - target
         let ns = textView.textStorage.string as NSString
         let searchRange = NSRange(location: 0, length: min(dropCount, ns.length))
-        let newlineRange = ns.range(of: "\n", options: [], range: searchRange)
+        // Delete up to the newest newline in the dropped prefix; searching
+        // forward would only remove the first line and let output grow forever.
+        let newlineRange = ns.range(of: "\n", options: [.backwards], range: searchRange)
         var removeLength = dropCount
         if newlineRange.location != NSNotFound {
             removeLength = newlineRange.location + newlineRange.length

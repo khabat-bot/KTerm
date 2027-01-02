@@ -602,6 +602,16 @@ private final class EnvironmentGuard {
     }
 
     func restore() {
+        if Thread.isMainThread {
+            restoreNow()
+        } else {
+            DispatchQueue.main.sync { [self] in
+                restoreNow()
+            }
+        }
+    }
+
+    private func restoreNow() {
         for (key, value) in saved {
             value.withCString { _ = setenv(key, $0, 1) }
         }
@@ -1883,6 +1893,68 @@ final class ConsoleModel {
         if fm.fileExists(atPath: certsDir) {
             env.set("SSL_CERT_DIR", certsDir)
         }
+
+        let searchPaths = installedSearchPaths(in: documents)
+        if !searchPaths.include.isEmpty {
+            let paths = searchPaths.include.joined(separator: ":")
+            env.set("CPATH", paths)
+            env.set("C_INCLUDE_PATH", paths)
+            env.set("CPLUS_INCLUDE_PATH", paths)
+        }
+        if !searchPaths.library.isEmpty {
+            env.set("LIBRARY_PATH", searchPaths.library.joined(separator: ":"))
+        }
+    }
+
+    // Finds headers and libraries installed by km under Documents so any
+    // installed compiler or build tool can find them without name checks.
+    private func installedSearchPaths(in documents: URL) -> (include: [String], library: [String]) {
+        let fm = FileManager.default
+        var include: [String] = []
+        var library: [String] = []
+
+        func addDirectory(_ url: URL, to paths: inout [String]) {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else { return }
+            let path = url.standardizedFileURL.path
+            if !paths.contains(path) {
+                paths.append(path)
+            }
+        }
+
+        func childDirectories(of url: URL) -> [URL] {
+            guard let items = try? fm.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) else { return [] }
+            return items
+                .filter { item in
+                    var isDirectory: ObjCBool = false
+                    return fm.fileExists(atPath: item.path, isDirectory: &isDirectory) && isDirectory.boolValue
+                }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+
+        let usr = documents.appendingPathComponent("usr", isDirectory: true)
+        let usrLib = usr.appendingPathComponent("lib", isDirectory: true)
+        for directory in childDirectories(of: usrLib) {
+            addDirectory(directory.appendingPathComponent("include", isDirectory: true), to: &include)
+            addDirectory(directory, to: &library)
+        }
+        addDirectory(usr.appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(usr.appendingPathComponent("local", isDirectory: true).appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(documents.appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(usrLib, to: &library)
+        addDirectory(documents.appendingPathComponent("lib", isDirectory: true), to: &library)
+        addDirectory(usr.appendingPathComponent("local", isDirectory: true).appendingPathComponent("lib", isDirectory: true), to: &library)
+
+        let sdks = usr.appendingPathComponent("share/SDKs", isDirectory: true)
+        for sdk in childDirectories(of: sdks) {
+            addDirectory(sdk.appendingPathComponent("usr/include", isDirectory: true), to: &include)
+            addDirectory(sdk.appendingPathComponent("usr/lib", isDirectory: true), to: &library)
+        }
+        return (include, library)
     }
 
     private func loadedImageBase(
@@ -1941,11 +2013,15 @@ final class ConsoleModel {
         let fm = FileManager.default
         let docs = URL(fileURLWithPath: documentsPath)
         let envGuard = EnvironmentGuard()
-        configureProgramEnvironment(
-            envGuard,
-            documents: docs,
-            workingDirectory: workingDirectory
-        )
+        // setenv/unsetenv are not safe to run concurrently with getenv on the
+        // main thread, where UIKit and Foundation read the environment.
+        DispatchQueue.main.sync {
+            configureProgramEnvironment(
+                envGuard,
+                documents: docs,
+                workingDirectory: workingDirectory
+            )
+        }
         defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)
         var loadPath = originalPath
