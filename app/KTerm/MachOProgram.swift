@@ -139,6 +139,7 @@ enum MachOProgram {
         }
 
         var bytes = parsed.bytes
+        retargetMacOSPlatform(&bytes, parsed: parsed)
 
         // Turn the executable into a dylib dyld will accept through dlopen.
         writeU32(&bytes, 12, fileTypeDylib)
@@ -211,13 +212,33 @@ enum MachOProgram {
     // finds libraries in Documents/lib and has no jailbreak path left.
     static func patchedLoadCommandsData(_ data: Data, libraryDirectory: String) throws -> Data {
         let parsed = try parse(Array(data))
+        var input = parsed.bytes
+        retargetMacOSPlatform(&input, parsed: parsed)
         let bytes = try applyingLoadCommandChanges(
-            to: parsed.bytes,
+            to: input,
             parsed: parsed,
             addIDName: nil,
             libraryDirectory: libraryDirectory
         )
         return Data(bytes)
+    }
+
+    // tcc on iOS writes arm64 executables marked as macOS. Retarget those, but
+    // leave iOS Simulator and other platforms untouched so their errors stay clear.
+    private static func retargetMacOSPlatform(_ bytes: inout [UInt8], parsed: Parsed) {
+        for item in parsed.commands {
+            guard item.offset + item.size <= bytes.count else { continue }
+            if item.cmd == lcBuildVersion, item.size >= 24,
+               readU32(bytes, item.offset + 8) == platformMacOS {
+                writeU32(&bytes, item.offset + 8, platformIOS)
+                writeU32(&bytes, item.offset + 12, iosMinimumVersion)
+                writeU32(&bytes, item.offset + 16, iosMinimumVersion)
+            } else if item.cmd == lcVersionMinMacOSX, item.size >= 16 {
+                writeU32(&bytes, item.offset, lcVersionMinIPhoneOS)
+                writeU32(&bytes, item.offset + 8, iosMinimumVersion)
+                writeU32(&bytes, item.offset + 12, iosMinimumVersion)
+            }
+        }
     }
 
     // Keeps the load command area within the fixed space before the first
@@ -261,24 +282,6 @@ enum MachOProgram {
                 if path.hasPrefix("/var/jb") {
                     // Drop jailbreak rpaths; the Documents/lib rpath replaces them.
                     continue
-                }
-                rebuilt.append(contentsOf: raw)
-                commandCount += 1
-            case lcBuildVersion:
-                // tcc on iOS writes an arm64 executable marked as macOS. Point
-                // it at iOS so dyld will load the patched copy on the phone.
-                if raw.count >= 24, readU32(raw, 8) == platformMacOS {
-                    writeU32(&raw, 8, platformIOS)
-                    writeU32(&raw, 12, iosMinimumVersion)
-                    writeU32(&raw, 16, iosMinimumVersion)
-                }
-                rebuilt.append(contentsOf: raw)
-                commandCount += 1
-            case lcVersionMinMacOSX:
-                if raw.count >= 16 {
-                    writeU32(&raw, 0, lcVersionMinIPhoneOS)
-                    writeU32(&raw, 8, iosMinimumVersion)
-                    writeU32(&raw, 12, iosMinimumVersion)
                 }
                 rebuilt.append(contentsOf: raw)
                 commandCount += 1
