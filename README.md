@@ -8,10 +8,11 @@ Prebuilt programs are loaded the way LiveContainer loads apps: the app changes t
 
 - Full-screen terminal surface with an inline prompt and input line, colored prompt, high-contrast 17 pt monospace text, red errors, a dark keyboard, and an extra-keys row (Ctrl, Esc, arrows, Tab, Paste) above the keyboard.
 - Sticky Ctrl supports Ctrl-C, Ctrl-D, Ctrl-L, Ctrl-A/E/B/F, Ctrl-W/U/K, and Ctrl-P/N from the button row or a hardware keyboard.
-- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`, `km`.
+- Built-in commands: `help`, `clear`, `ls`, `run <name>`, `cc`, `cert`, `km`. A real executable installed in `Documents/bin` with the same name takes priority over the built-in; when no real one is installed, the built-in still works.
 - Guest `.ipa` launcher: `./game.ipa` runs an IPA in the current folder, and a bare `game` or `game.ipa` runs `Documents/Apps/game.ipa`. The guest runs inside KTerm's process with its own bundle resources and Info.plist, its own data container, on-device signing, and a full-screen UIKit lifecycle. The terminal hides while it runs and comes back when it closes.
-- Package manager `km`: `km update`, `km search <word>`, `km info <name>`, `km add <name>` (alias `install`), `km del <name>`, `km list`, and `km repo add <url>` / `km repo list`. The initial repository is `https://apt.owngoal.dev/`.
-- A bare name runs `Documents/bin/<name>` when that file exists. `./name` runs a file in the current folder. Arguments after the name go to the program, for example `fastfetch --logo none`. If nothing matches, KTerm prints `not found`.
+- Package manager `km`: `km update`, `km search <word>`, `km info <name>`, `km add <name>` (alias `install`), `km del <name>`, `km list`, and `km repo add <url>` / `km repo list`. The initial repository is `https://apt.owngoal.dev/`. Repositories with a flat `Packages` index and Debian `dists/` repositories such as Procursus (`https://apt.procurs.us/`) both work.
+- `km add` installs dependencies too, including shared libraries. Packages from Procursus unpack under Documents: commands go to `Documents/bin`, libraries to `Documents/lib` (with rpaths rewritten so they do not use `/var/jb`), and runtime files (terminfo, vim runtime, CA certificates) to `Documents/usr/share` and `Documents/etc`. Real curl, wget, nano, vim, and coreutils binaries install and run in KTerm.
+- A bare name runs `Documents/bin/<name>` when that file exists, before any built-in command or KTerm's own curl/wget/edit/nano. `./name` runs a file in the current folder. Arguments after the name go to the program, for example `fastfetch --logo none`. If nothing matches, KTerm prints `not found`.
 - Prebuilt arm64 iOS programs (Mach-O `MH_EXECUTE`) are patched to `MH_DYLIB`, loaded with `dlopen`, and entered at their `LC_MAIN` entry with `argc` and `argv`. They do not need `kterm_main`.
 - `cc hello.c [-o name]` writes a program named `hello` into the current folder with the built-in tcc compiler and does not run it. `./hello` runs it. Plain `int main(int argc, char **argv)` works.
 - `run hello.dylib` still loads a legacy dylib from the current folder, calls `int kterm_main(int argc, char **argv)`, streams stdout and stderr, feeds typed lines to stdin, and prints the exit code.
@@ -85,8 +86,10 @@ km del fastfetch
 ```
 
 - `km repo add <url>` adds an https repository; the initial repository is `https://apt.owngoal.dev/`, which serves a `Packages` index at `<url>Packages`.
-- `km add` resolves dependencies first. Dependencies present in a repository are pulled too; a missing dependency stops the install and names the missing package.
+- `km add` resolves dependencies first, including shared-library and data packages; a missing dependency stops the install and names the missing package.
 - `km add` records installed files in `Documents/.km` and keeps the package index there. `km del` removes the installed files and record.
+- `km repo add https://apt.procurs.us/` adds Procursus; `km update` reads its `dists/` index. `km add curl`, `km add nano`, `km add vim`, or `km add coreutils` install real tools and their libraries. Installed libraries are signed with your certificate when `km add` runs after `cert import`.
+- Real interactive programs such as vim and nano take over the terminal screen and accept keys; quit them normally (`:q` in vim, Ctrl-X in nano).
 - Packages that need jailbreak bootstrap libraries may depend on packages not in the repository; `km` tells you which one is missing.
 
 ## Put a dylib in Documents

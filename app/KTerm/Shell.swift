@@ -1324,12 +1324,12 @@ final class Shell {
         var output = ""
         for raw in args {
             let name = raw.lowercased()
-            if Shell.shellCommands.contains(name) {
+            if let url = executableURL(forCommand: raw) {
+                output += "\(raw): \(url.path)\n"
+            } else if Shell.shellCommands.contains(name) {
                 output += "\(raw): KTerm built-in command.\n"
             } else if Shell.appCommands.contains(name) {
                 output += "\(raw): KTerm command.\n"
-            } else if let url = executableURL(forCommand: raw) {
-                output += "\(raw): \(url.path)\n"
             } else {
                 output += "\(raw): not found\n"
             }

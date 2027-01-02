@@ -416,6 +416,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private let textView = UITextView()
     private let ctrlButton = TerminalKeyButton(type: .custom)
     private let copyMenuView = TerminalCopyMenuView()
+    private let showKeyboardButton = UIButton(type: .system)
     private let ansiRenderer = TerminalAnsiRenderer()
 
     private var fontSize: CGFloat = TerminalSettings.fontSize
@@ -445,6 +446,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // [committedLength ..< inputStart)   prompt
     // [inputStart ..< end)               the editable input line
     private var committedLength = 0
+    private var committedNewlines = 0
     private var promptLength = 0
     private var tailAttached = false
     private var tailDetached = false
@@ -452,12 +454,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var pendingStyleRange: NSRange?
     private var lastCursorOffset = 0
 
-    private let maxOutputChars = 1_500_000
+    private let maxOutputChars = 100_000
+    private let floodMaxOutputChars = 2_048
+    private let maxOutputLines = 1_500
+    private let floodMaxOutputLines = 200
     private let maxInputUnits = 8_000
     private var stickToBottom = true
     private var scrollScheduled = false
 
-    private var queuedOutput: [(text: String, style: TerminalOutputStyle)] = []
+    private var queuedOutput: [(text: String, style: TerminalOutputStyle, flood: Bool)] = []
     private var queuedOutputChars = 0
     private var pendingTailRefresh = false
     private var pendingAnsiReset = false
@@ -478,6 +483,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var historyDraft = ""
 
     private var ctrlPending = false
+    private var interactiveMode = false
+    private var savedInteractiveStorage: NSAttributedString?
+    private var savedCommittedLength = 0
+    private var savedCommittedNewlines = 0
+    private var savedStickToBottom = true
+    private var pendingInteractiveRender = false
 
     private var completionDisplayRange: NSRange?
 
@@ -491,8 +502,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         buildViews()
         buildLayout()
 
-        model.onAppend = { [weak self] text, style in
-            self?.appendOutput(text, style: style)
+        model.onAppend = { [weak self] text, style, flood in
+            self?.appendOutput(text, style: style, flood: flood)
         }
         model.onClear = { [weak self] in
             self?.handleModelClear()
@@ -503,11 +514,23 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         model.onPromptChange = { [weak self] in
             self?.refreshPrompt()
         }
+        model.onInteractiveChange = { [weak self] active in
+            self?.handleInteractiveChange(active)
+        }
+        model.onScreenUpdate = { [weak self] emulator in
+            self?.renderInteractiveScreen(emulator)
+        }
         renderTail(prompt: model.promptText, input: "", cursorOffset: 0)
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(keyboardDidShow(_:)),
             name: UIResponder.keyboardDidShowNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardDidHide(_:)),
+            name: UIResponder.keyboardDidHideNotification,
             object: nil
         )
         model.start()
@@ -520,6 +543,16 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     @objc private func keyboardDidShow(_ notification: Notification) {
         suppressKeyboardExtras()
         syncCopyMenu()
+        showKeyboardButton.isHidden = true
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
+    }
+
+    @objc private func keyboardDidHide(_ notification: Notification) {
+        syncCopyMenu()
+        showKeyboardButton.isHidden = false
+        view.layoutIfNeeded()
+        updateTerminalSize(force: true)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -528,6 +561,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         if !textView.isFirstResponder {
             textView.becomeFirstResponder()
         }
+        showKeyboardButton.isHidden = textView.isFirstResponder
         syncCopyMenu()
         updateTerminalSize()
     }
@@ -564,6 +598,24 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.text = ""
         textView.typingAttributes = inputAttributes
         view.addSubview(textView)
+
+        showKeyboardButton.translatesAutoresizingMaskIntoConstraints = false
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        if let keyboardIcon = UIImage(systemName: "keyboard", withConfiguration: symbolConfig) {
+            showKeyboardButton.setImage(keyboardIcon, for: .normal)
+        } else {
+            showKeyboardButton.setTitle("Show", for: .normal)
+            showKeyboardButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        }
+        showKeyboardButton.tintColor = .white
+        showKeyboardButton.backgroundColor = barBackground.withAlphaComponent(0.92)
+        showKeyboardButton.layer.cornerRadius = 12
+        showKeyboardButton.layer.borderWidth = 0.5
+        showKeyboardButton.layer.borderColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        showKeyboardButton.accessibilityLabel = "Show keyboard"
+        showKeyboardButton.isHidden = true
+        showKeyboardButton.addTarget(self, action: #selector(showKeyboardTapped), for: .touchUpInside)
+        view.addSubview(showKeyboardButton)
 
         copyMenuView.copyButton.addTarget(self, action: #selector(copySelectionTapped), for: .touchUpInside)
         copyMenuView.isHidden = true
@@ -642,6 +694,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             ("→", #selector(rightTapped), "Cursor right"),
             ("Tab", #selector(tabTapped), "Tab complete"),
             ("Paste", #selector(pasteTapped), "Paste clipboard"),
+            ("Hide", #selector(hideKeyboardTapped), "Hide keyboard"),
             ("Settings", #selector(settingsTapped), "Settings"),
         ]
         for (title, action, label) in keys {
@@ -685,7 +738,26 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            showKeyboardButton.widthAnchor.constraint(equalToConstant: 44),
+            showKeyboardButton.heightAnchor.constraint(equalToConstant: 44),
+            showKeyboardButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
+            showKeyboardButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -16),
         ])
+    }
+
+    // MARK: - Keyboard
+
+    @objc private func hideKeyboardTapped() {
+        clearCtrlPending()
+        textView.resignFirstResponder()
+    }
+
+    @objc private func showKeyboardTapped() {
+        clearCtrlPending()
+        view.layoutIfNeeded()
+        if textView.becomeFirstResponder() {
+            showKeyboardButton.isHidden = true
+        }
     }
 
     // MARK: - Settings and terminal size
@@ -1020,6 +1092,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             storage.deleteCharacters(in: NSRange(location: committedLength, length: storage.length - committedLength))
         } else if committedLength > storage.length {
             committedLength = storage.length
+            committedNewlines = newlineCount(in: storage.string)
         }
         let promptAttr = styledPrompt(prompt)
         let inputAttr = NSAttributedString(string: input, attributes: inputAttributes)
@@ -1068,6 +1141,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             isMutatingText = false
         } else if committedLength > storage.length {
             committedLength = storage.length
+            committedNewlines = newlineCount(in: storage.string)
         }
         promptLength = 0
         tailAttached = false
@@ -1112,6 +1186,180 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         refreshPrompt()
     }
 
+    // MARK: - Interactive full-screen programs
+
+    private func handleInteractiveChange(_ active: Bool) {
+        if active {
+            guard !interactiveMode else { return }
+            collapseSelectionForAction()
+            hideCopyMenu()
+            cancelSelectionSettle()
+            if tailAttached {
+                removeTail()
+            }
+            savedInteractiveStorage = NSAttributedString(attributedString: textView.textStorage)
+            savedCommittedLength = committedLength
+            savedCommittedNewlines = committedNewlines
+            savedStickToBottom = stickToBottom
+            interactiveMode = true
+            pendingInteractiveRender = false
+            tailDetached = true
+            isMutatingText = true
+            textView.textStorage.setAttributedString(NSAttributedString())
+            committedLength = 0
+            committedNewlines = 0
+            promptLength = 0
+            tailAttached = false
+            isMutatingText = false
+            textView.tintColor = .clear
+            textView.isScrollEnabled = false
+            textView.selectedRange = NSRange(location: 0, length: 0)
+            textView.setContentOffset(.zero, animated: false)
+            ensureFirstResponder()
+            view.layoutIfNeeded()
+            updateTerminalSize(force: true)
+        } else {
+            guard interactiveMode else { return }
+            interactiveMode = false
+            pendingInteractiveRender = false
+            textView.isScrollEnabled = true
+            textView.tintColor = accent
+            isMutatingText = true
+            if let saved = savedInteractiveStorage {
+                textView.textStorage.setAttributedString(saved)
+            } else {
+                textView.textStorage.setAttributedString(NSAttributedString())
+            }
+            let savedLength = min(savedCommittedLength, textView.textStorage.length)
+            if savedLength < textView.textStorage.length {
+                textView.textStorage.deleteCharacters(in: NSRange(location: savedLength, length: textView.textStorage.length - savedLength))
+            }
+            committedLength = savedLength
+            committedNewlines = savedCommittedNewlines
+            promptLength = 0
+            tailAttached = false
+            tailDetached = false
+            lastCursorOffset = 0
+            savedInteractiveStorage = nil
+            isMutatingText = false
+            stickToBottom = savedStickToBottom
+            ansiRenderer.reset()
+            attachFreshTail()
+            if stickToBottom {
+                scheduleScrollToBottom()
+            }
+            ensureFirstResponder()
+            view.layoutIfNeeded()
+            updateTerminalSize(force: true)
+        }
+    }
+
+    private func interactiveColor(_ color: TerminalColor?) -> UIColor? {
+        switch color {
+        case .none:
+            return nil
+        case .some(.indexed(let value)):
+            return TerminalAnsiPalette.color256(value)
+        case .some(.rgb(let r, let g, let b)):
+            return TerminalAnsiPalette.rgb(r, g, b)
+        }
+    }
+
+    private func interactiveAttributes(
+        style: TerminalStyle,
+        regularFont: UIFont,
+        boldFont: UIFont
+    ) -> [NSAttributedString.Key: Any] {
+        var foreground = interactiveColor(style.foreground) ?? outputColor
+        var backgroundColor = interactiveColor(style.background) ?? background
+        if style.inverse {
+            swap(&foreground, &backgroundColor)
+        }
+        if style.dim {
+            foreground = foreground.withAlphaComponent(0.65)
+        }
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: style.bold ? boldFont : regularFont,
+            .foregroundColor: foreground,
+            .backgroundColor: backgroundColor,
+        ]
+        if style.italic {
+            attributes[.obliqueness] = 0.18
+        }
+        if style.underline {
+            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if style.strikethrough {
+            attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+        return attributes
+    }
+
+    private func renderInteractiveScreen(_ emulator: TerminalEmulator) {
+        guard interactiveMode else { return }
+        let regularFont = bodyFont
+        let boldFont = promptFont
+        let result = NSMutableAttributedString()
+        var runText = ""
+        var runStyle: TerminalStyle?
+
+        func appendRun() {
+            guard !runText.isEmpty, let style = runStyle else {
+                runText = ""
+                runStyle = nil
+                return
+            }
+            result.append(NSAttributedString(
+                string: runText,
+                attributes: interactiveAttributes(style: style, regularFont: regularFont, boldFont: boldFont)
+            ))
+            runText = ""
+            runStyle = nil
+        }
+
+        for row in 0..<emulator.rows {
+            for column in 0..<emulator.columns {
+                let cell = emulator.cell(row: row, column: column)
+                var style = cell.style
+                if emulator.cursorVisible && emulator.cursorRow == row && emulator.cursorColumn == column {
+                    style.inverse.toggle()
+                }
+                if runStyle == nil || runStyle! != style {
+                    appendRun()
+                    runStyle = style
+                }
+                runText.append(cell.character)
+            }
+            appendRun()
+            if row < emulator.rows - 1 {
+                result.append(NSAttributedString(string: "\n", attributes: [
+                    .font: regularFont,
+                    .foregroundColor: outputColor,
+                    .backgroundColor: background,
+                ]))
+            }
+        }
+
+        isMutatingText = true
+        textView.textStorage.beginEditing()
+        textView.textStorage.setAttributedString(result)
+        textView.textStorage.endEditing()
+        committedLength = textView.textStorage.length
+        committedNewlines = 0
+        promptLength = 0
+        tailAttached = false
+        isMutatingText = false
+        textView.typingAttributes = [
+            .font: regularFont,
+            .foregroundColor: outputColor,
+            .backgroundColor: background,
+        ]
+        if textView.selectedRange.length != 0 {
+            textView.selectedRange = NSRange(location: 0, length: 0)
+        }
+        textView.setContentOffset(.zero, animated: false)
+    }
+
     private func handleModelClear() {
         cancelSelectionSettle()
         let hadTail = tailAttached && !tailDetached
@@ -1126,6 +1374,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
+        committedNewlines = 0
         promptLength = 0
         tailAttached = false
         isMutatingText = false
@@ -1532,7 +1781,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             queuedOutput.removeAll(keepingCapacity: true)
             queuedOutputChars = 0
             for item in items {
-                appendOutputNow(item.text, style: item.style)
+                appendOutputNow(item.text, style: item.style, flood: item.flood)
             }
         }
         if pendingTailRefresh {
@@ -1546,8 +1795,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         syncCopyMenu()
     }
 
-    private func trimQueuedOutput() {
-        let limit = maxOutputChars
+    private func trimQueuedOutput(limit: Int) {
         while queuedOutputChars > limit && queuedOutput.count > 1 {
             let removed = queuedOutput.removeFirst()
             queuedOutputChars -= removed.text.utf16.count
@@ -1732,6 +1980,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         clearCtrlPending()
         clearCompletionDisplay()
         guard textView.markedTextRange == nil else { return }
+        if model.isInteractiveProgramRunning {
+            model.sendReturn()
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive {
             acceptReverseSearchForSend()
         }
@@ -1764,6 +2017,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         collapseSelectionForAction()
         resetHistoryPosition()
         stickToBottom = true
+        if model.isProgramRunning {
+            model.interrupt()
+            ensureFirstResponder()
+            return
+        }
         detachTailForAction()
         model.interrupt()
         attachFreshTail()
@@ -1808,6 +2066,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func leftTapped() {
         clearCtrlPending()
+        if model.isInteractiveProgramRunning {
+            model.sendArrowKey(.left)
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive { cancelReverseSearch() }
         moveInputCursor(by: -1)
         ensureFirstResponder()
@@ -1815,6 +2078,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func rightTapped() {
         clearCtrlPending()
+        if model.isInteractiveProgramRunning {
+            model.sendArrowKey(.right)
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive { cancelReverseSearch() }
         moveInputCursor(by: 1)
         ensureFirstResponder()
@@ -1822,6 +2090,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func historyUpTapped() {
         clearCtrlPending()
+        if model.isInteractiveProgramRunning {
+            model.sendArrowKey(.up)
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive { cancelReverseSearch() }
         historyUp()
         ensureFirstResponder()
@@ -1829,6 +2102,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     @objc private func historyDownTapped() {
         clearCtrlPending()
+        if model.isInteractiveProgramRunning {
+            model.sendArrowKey(.down)
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive { cancelReverseSearch() }
         historyDown()
         ensureFirstResponder()
@@ -1839,6 +2117,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         clearCompletionDisplay()
         if reverseSearchActive { cancelReverseSearch() }
         guard let raw = UIPasteboard.general.string, !raw.isEmpty else {
+            ensureFirstResponder()
+            return
+        }
+        if model.isInteractiveProgramRunning {
+            model.sendText(raw)
             ensureFirstResponder()
             return
         }
@@ -1856,6 +2139,15 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // MARK: - Control shortcuts
 
     private func handleControlCharacter(_ scalar: UnicodeScalar) -> Bool {
+        if model.isInteractiveProgramRunning {
+            if scalar == "c" || scalar == "C" {
+                clearCtrlPending()
+                model.interrupt()
+                return true
+            }
+            model.sendControlByte(UInt8(scalar.value & 0x1F))
+            return true
+        }
         if reverseSearchActive {
             switch scalar {
             case "c", "C":
@@ -2022,6 +2314,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
+        committedNewlines = 0
         promptLength = 0
         tailAttached = false
         isMutatingText = false
@@ -2082,6 +2375,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     @objc private func tabTapped() {
         clearCtrlPending()
         guard textView.markedTextRange == nil else { return }
+        if model.isInteractiveProgramRunning {
+            model.sendTabKey()
+            ensureFirstResponder()
+            return
+        }
         if reverseSearchActive {
             cancelReverseSearch()
             ensureFirstResponder()
@@ -2248,6 +2546,37 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard textView === self.textView else { return true }
+        if model.isInteractiveProgramRunning {
+            if text == "\n" || text == "\r" {
+                clearCtrlPending()
+                model.sendReturn()
+                ensureFirstResponder()
+                return false
+            }
+            if text == "\t" {
+                clearCtrlPending()
+                model.sendTabKey()
+                ensureFirstResponder()
+                return false
+            }
+            if ctrlPending, text.utf16.count == 1, let scalar = text.unicodeScalars.first {
+                clearCtrlPending()
+                _ = handleControlCharacter(scalar)
+                ensureFirstResponder()
+                return false
+            }
+            if ctrlPending {
+                clearCtrlPending()
+            }
+            if text.isEmpty {
+                model.sendBackspace()
+                ensureFirstResponder()
+                return false
+            }
+            model.sendText(text)
+            ensureFirstResponder()
+            return false
+        }
         if textView.markedTextRange != nil {
             return true
         }
@@ -2431,38 +2760,50 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     // MARK: - Output
 
-    private func appendOutput(_ text: String, style: TerminalOutputStyle) {
-        guard !text.isEmpty else { return }
+    private func appendOutput(_ text: String, style: TerminalOutputStyle, flood: Bool = false) {
+        guard !text.isEmpty, !interactiveMode else { return }
         if hasActiveSelection {
-            queuedOutput.append((text: text, style: style))
+            queuedOutput.append((text: text, style: style, flood: flood))
             queuedOutputChars += text.utf16.count
-            if queuedOutputChars > maxOutputChars {
-                trimQueuedOutput()
+            let limit = flood ? floodMaxOutputChars : maxOutputChars
+            if queuedOutputChars > limit {
+                trimQueuedOutput(limit: limit)
             }
             return
         }
-        appendOutputNow(text, style: style)
+        appendOutputNow(text, style: style, flood: flood)
     }
 
-    private func appendOutputNow(_ text: String, style: TerminalOutputStyle) {
+    private func appendOutputNow(_ text: String, style: TerminalOutputStyle, flood: Bool = false) {
         guard !text.isEmpty else { return }
         clearCompletionDisplay()
+        if interactiveMode { return }
         if style != .normal {
             ansiRenderer.reset()
         }
-        let attributed = attributedOutput(text, style: style)
+        let limit = flood ? floodMaxOutputChars : maxOutputChars
+        let lineLimit = flood ? floodMaxOutputLines : maxOutputLines
+        let boundedText: String
+        if text.utf16.count > limit {
+            boundedText = String(text.suffix(limit / 2))
+        } else {
+            boundedText = text
+        }
+        let attributed = attributedOutput(boundedText, style: style)
         guard attributed.length > 0 else { return }
         let storage = textView.textStorage
         let oldSelection = textView.selectedRange
         let wasAtBottom = stickToBottom
         let insertionPoint = committedLength
         let delta = attributed.length
+        let addedNewlines = newlineCount(in: attributed.string)
 
         isMutatingText = true
         storage.beginEditing()
         storage.insert(attributed, at: insertionPoint)
         storage.endEditing()
         committedLength += delta
+        committedNewlines += addedNewlines
 
         if tailAttached {
             var desired = oldSelection
@@ -2487,31 +2828,57 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
-        trimOutputIfNeeded()
+        trimOutputIfNeeded(limit: limit, lineLimit: lineLimit)
         syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
     }
 
-    private func trimOutputIfNeeded() {
+    private func newlineCount(in text: String) -> Int {
+        var count = 0
+        for byte in text.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
+    private func trimOutputIfNeeded(limit: Int? = nil, lineLimit: Int? = nil) {
         guard !hasActiveSelection else { return }
-        guard committedLength > maxOutputChars else { return }
-        let target = maxOutputChars * 2 / 3
-        let dropCount = committedLength - target
+        let cap = limit ?? maxOutputChars
+        let lineCap = lineLimit ?? maxOutputLines
+        let overChars = committedLength > cap
+        let overLines = committedNewlines > lineCap
+        guard overChars || overLines else { return }
+        var dropCount = overChars ? committedLength - cap / 2 : 0
+        if overLines {
+            // Drop roughly enough characters to bring the line count down by half.
+            let surplus = committedNewlines - lineCap / 2
+            if surplus > 0 {
+                let proportion = min(1.0, Double(surplus) / Double(max(1, committedNewlines)))
+                dropCount = max(dropCount, Int(Double(committedLength) * proportion))
+            }
+        }
+        dropCount = max(1, min(dropCount, max(0, committedLength - 1)))
         let ns = textView.textStorage.string as NSString
         let searchRange = NSRange(location: 0, length: min(dropCount, ns.length))
-        let newlineRange = ns.range(of: "\n", options: [], range: searchRange)
+        // Delete up to the newest newline in the dropped prefix; searching
+        // forward would only remove the first line and let output grow forever.
+        let newlineRange = ns.range(of: "\n", options: [.backwards], range: searchRange)
         var removeLength = dropCount
         if newlineRange.location != NSNotFound {
             removeLength = newlineRange.location + newlineRange.length
         }
         removeLength = max(0, min(removeLength, committedLength))
         guard removeLength > 0 else { return }
+        let removedNewlines = newlineCount(in: ns.substring(with: NSRange(location: 0, length: removeLength)))
         let savedCursor = currentCursorOffset()
         isMutatingText = true
+        textView.textStorage.beginEditing()
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
+        textView.textStorage.endEditing()
         committedLength -= removeLength
+        committedNewlines = max(0, committedNewlines - removedNewlines)
         if tailAttached {
             lastCursorOffset = savedCursor
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))

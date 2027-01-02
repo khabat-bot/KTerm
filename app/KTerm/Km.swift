@@ -419,12 +419,21 @@ enum KmIndex {
         installed: [KmInstalledPackage]
     ) throws -> [KmPackage] {
         let latest = latestPackages(from: packages)
+        var latestByID: [String: KmPackage] = [:]
+        for pkg in latest {
+            latestByID[pkg.package.lowercased()] = pkg
+        }
         var satisfied = Set<String>()
         for entry in installed {
             satisfied.insert(entry.package.lowercased())
             if let name = entry.name { satisfied.insert(name.lowercased()) }
             if let command = entry.commandName { satisfied.insert(command.lowercased()) }
             satisfied.insert(shortPackageName(entry.package))
+            if let indexed = latestByID[entry.package.lowercased()] {
+                for provided in providesNames(indexed.provides) {
+                    satisfied.insert(provided)
+                }
+            }
         }
 
         var plan: [KmPackage] = []
@@ -446,6 +455,14 @@ enum KmIndex {
                 if providesNames(planned.provides).contains(lower) { return true }
             }
             return false
+        }
+
+        func matches(_ pkg: KmPackage, _ name: String) -> Bool {
+            let lower = name.lowercased()
+            if pkg.package.lowercased() == lower { return true }
+            if pkg.name?.lowercased() == lower { return true }
+            if shortPackageName(pkg.package) == lower { return true }
+            return providesNames(pkg.provides).contains(lower)
         }
 
         func findProvider(_ name: String) -> KmPackage? {
@@ -473,13 +490,19 @@ enum KmIndex {
             for group in dependencyGroups(pkg) {
                 var resolved = false
                 for alternative in group {
-                    if isSatisfied(alternative) {
+                    if matches(pkg, alternative) || isSatisfied(alternative) {
                         resolved = true
                         break
                     }
                     if let provider = findProvider(alternative) {
+                        let providerKey = provider.package.lowercased()
+                        // Self dependencies and dependency cycles resolve against the package being planned.
+                        if providerKey == key || visiting.contains(providerKey) || plannedIDs.contains(providerKey) {
+                            resolved = true
+                            break
+                        }
                         try addPackage(provider, neededBy: pkg.package)
-                        if isSatisfied(alternative) || plannedIDs.contains(provider.package.lowercased()) {
+                        if isSatisfied(alternative) || plannedIDs.contains(providerKey) || visiting.contains(providerKey) {
                             resolved = true
                             break
                         }
@@ -618,12 +641,13 @@ enum Km {
         arguments: [String],
         documentsURL: URL,
         emit: @escaping (String, Bool) -> Void,
-        download: ((URL) throws -> Data)? = nil
+        download: ((URL) throws -> Data)? = nil,
+        signLibrary: ((Data, String) throws -> Data)? = nil
     ) {
         let store = KmStore(documentsURL: documentsURL)
         let fetch = download ?? { try KmNetwork.download(url: $0) }
         do {
-            try run(arguments: arguments, store: store, fetch: fetch, emit: emit)
+            try run(arguments: arguments, store: store, fetch: fetch, signLibrary: signLibrary, emit: emit)
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             emit("km: \(message)", true)
@@ -639,7 +663,7 @@ enum Km {
           km add <name>          download and install a package (alias: km install)
           km del <name>          remove an installed package
           km list                list installed packages
-          km repo add <url>      add an https package repository
+          km repo add <url>      add an https package repository (Packages or dists/)
           km repo list           list repositories
           km help                show this help
         """
@@ -649,6 +673,7 @@ enum Km {
         arguments: [String],
         store: KmStore,
         fetch: (URL) throws -> Data,
+        signLibrary: ((Data, String) throws -> Data)?,
         emit: (String, Bool) -> Void
     ) throws {
         guard let command = arguments.first?.lowercased() else {
@@ -701,7 +726,7 @@ enum Km {
             infoLines(pkg).forEach { emit($0, false) }
         case "add", "install":
             guard !args.isEmpty else { throw KmError.message("Usage: km add <name>") }
-            try add(packages: args, store: store, fetch: fetch, emit: emit)
+            try add(packages: args, store: store, fetch: fetch, signLibrary: signLibrary, emit: emit)
         case "del":
             guard args.count == 1 else { throw KmError.message("Usage: km del <name>") }
             try delete(name: args[0], store: store, emit: emit)
@@ -727,6 +752,11 @@ enum Km {
         }
     }
 
+    private struct RepositoryIndex {
+        let packages: [KmPackage]
+        let source: String
+    }
+
     private static func update(
         store: KmStore,
         fetch: (URL) throws -> Data,
@@ -738,30 +768,169 @@ enum Km {
         }
         var all: [KmPackage] = []
         for repo in repos {
-            guard let base = URL(string: repo),
-                  let packagesURL = URL(string: "Packages", relativeTo: base)?.absoluteURL else {
+            guard let base = URL(string: repo) else {
                 throw KmError.message("invalid repository URL: \(repo)")
             }
             emit("Updating \(base.absoluteString)...", false)
-            let data: Data
-            do {
-                data = try fetch(packagesURL)
-            } catch {
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                throw KmError.message("update failed for \(packagesURL.absoluteString): \(message)")
+            let index = try fetchRepositoryIndex(base: base, fetch: fetch)
+            guard !index.packages.isEmpty else {
+                throw KmError.message("no iphoneos-arm64 packages found in \(base.absoluteString). Check the repository URL.")
             }
-            guard let text = String(data: data, encoding: .utf8) else {
-                throw KmError.message("\(packagesURL.absoluteString) is not UTF-8 Packages text")
-            }
-            let packages = try KmIndex.parsePackages(text: text, repoBase: base)
-            guard !packages.isEmpty else {
-                throw KmError.message("no iphoneos-arm64 packages found in \(packagesURL.absoluteString). Check the repository URL.")
-            }
-            all.append(contentsOf: packages)
-            emit("  \(packages.count) packages from \(base.absoluteString)", false)
+            all.append(contentsOf: index.packages)
+            emit("  \(index.packages.count) packages from \(base.absoluteString) [\(index.source)]", false)
         }
         try store.savePackages(all)
         emit("Updated package index: \(all.count) package entries from \(repos.count) repository(s).", false)
+    }
+
+    private static func fetchRepositoryIndex(
+        base: URL,
+        fetch: (URL) throws -> Data
+    ) throws -> RepositoryIndex {
+        var flatError: String?
+        if let packagesURL = URL(string: "Packages", relativeTo: base)?.absoluteURL {
+            do {
+                let data = try fetch(packagesURL)
+                if let text = String(data: data, encoding: .utf8) {
+                    let packages = try KmIndex.parsePackages(text: text, repoBase: base)
+                    if !packages.isEmpty {
+                        return RepositoryIndex(packages: packages, source: packagesURL.absoluteString)
+                    }
+                }
+                flatError = "no iphoneos-arm64 packages found in \(packagesURL.absoluteString)"
+            } catch {
+                flatError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+
+        var distsError: String?
+        for suite in candidateSuites(base: base, fetch: fetch) {
+            let components = releaseComponents(base: base, suite: suite, fetch: fetch)
+            var combined: [KmPackage] = []
+            for component in components {
+                guard let packagesURL = URL(
+                    string: "dists/\(suite)/\(component)/binary-iphoneos-arm64/Packages",
+                    relativeTo: base
+                )?.absoluteURL else { continue }
+                guard let data = try? fetchRepositoryPackages(url: packagesURL, fetch: fetch),
+                      let text = String(data: data, encoding: .utf8) else { continue }
+                let packages = try KmIndex.parsePackages(text: text, repoBase: base)
+                combined.append(contentsOf: packages)
+            }
+            if !combined.isEmpty {
+                return RepositoryIndex(packages: combined, source: "dists/\(suite)")
+            }
+            if distsError == nil {
+                distsError = "no iphoneos-arm64 packages found in \(base.absoluteString) under dists/\(suite)"
+            }
+        }
+        let detail = distsError ?? flatError ?? "no package index found"
+        throw KmError.message("update failed for \(base.absoluteString): \(detail)")
+    }
+
+    private static func fetchRepositoryPackages(
+        url: URL,
+        fetch: (URL) throws -> Data
+    ) throws -> Data {
+        if let data = try? fetch(url), let text = String(data: data, encoding: .utf8), text.contains("Package:") {
+            return data
+        }
+        if let compressedURL = URL(string: url.absoluteString + ".zst") {
+            if let data = try? fetch(compressedURL) {
+                let unpacked = try KmDeb.decompressZstd(data)
+                if let text = String(data: unpacked, encoding: .utf8), text.contains("Package:") {
+                    return unpacked
+                }
+            }
+        }
+        return try fetch(url)
+    }
+
+    private static func releaseComponents(
+        base: URL,
+        suite: String,
+        fetch: (URL) throws -> Data
+    ) -> [String] {
+        guard let releaseURL = URL(string: "dists/\(suite)/Release", relativeTo: base)?.absoluteURL,
+              let data = try? fetch(releaseURL),
+              let text = String(data: data, encoding: .utf8) else {
+            return ["main"]
+        }
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("components:") {
+                let value = trimmed.dropFirst("components:".count)
+                let parts = value.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                if !parts.isEmpty {
+                    return parts
+                }
+            }
+        }
+        return ["main"]
+    }
+
+    private static func candidateSuites(
+        base: URL,
+        fetch: (URL) throws -> Data
+    ) -> [String] {
+        var found: [String] = []
+        if let distsURL = URL(string: "dists/", relativeTo: base)?.absoluteURL,
+           let data = try? fetch(distsURL),
+           let html = String(data: data, encoding: .utf8) {
+            found = distsSuiteNames(in: html)
+        }
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let exact = String(max(0, major * 100))
+        var ordered: [String] = []
+        func add(_ name: String) {
+            if !name.isEmpty && !ordered.contains(name) {
+                ordered.append(name)
+            }
+        }
+        if found.contains(exact) {
+            add(exact)
+        }
+        let numeric = found
+            .filter { !$0.isEmpty && $0.allSatisfy { $0.isNumber } }
+            .sorted { (Int($0) ?? 0) > (Int($1) ?? 0) }
+        for name in numeric {
+            add(name)
+        }
+        for name in found where !numeric.contains(name) {
+            add(name)
+        }
+        if ordered.isEmpty {
+            add(exact)
+            for name in ["3000", "2000", "1900", "1800", "stable"] {
+                add(name)
+            }
+        } else {
+            add(exact)
+        }
+        return ordered
+    }
+
+    private static func distsSuiteNames(in html: String) -> [String] {
+        var names: [String] = []
+        var searchStart = html.startIndex
+        while let href = html.range(of: "href=\"", range: searchStart..<html.endIndex) {
+            let valueStart = href.upperBound
+            guard let quoteEnd = html[valueStart...].firstIndex(of: "\"") else { break }
+            let value = String(html[valueStart..<quoteEnd])
+            searchStart = html.index(after: quoteEnd)
+            var trimmed = value
+            while trimmed.hasPrefix("/") { trimmed.removeFirst() }
+            guard trimmed.hasSuffix("/") else { continue }
+            trimmed.removeLast()
+            guard !trimmed.isEmpty, trimmed != "..", trimmed != ".", !trimmed.contains("/") else { continue }
+            let valid = trimmed.allSatisfy { ch in
+                ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == "."
+            }
+            if valid && !names.contains(trimmed) {
+                names.append(trimmed)
+            }
+        }
+        return names
     }
 
     private static func infoLines(_ pkg: KmPackage) -> [String] {
@@ -806,6 +975,7 @@ enum Km {
         packages queries: [String],
         store: KmStore,
         fetch: (URL) throws -> Data,
+        signLibrary: ((Data, String) throws -> Data)?,
         emit: (String, Bool) -> Void
     ) throws {
         let packages = try store.loadPackages()
@@ -822,14 +992,81 @@ enum Km {
         for pkg in plan {
             let isDependency = !rootIDs.contains(pkg.package.lowercased())
             emit("\(isDependency ? "Installing dependency" : "Installing") \(pkg.name ?? pkg.package) \(pkg.version)...", false)
-            try installPackage(pkg, store: store, fetch: fetch, installed: &installed, emit: emit)
+            try installPackage(pkg, store: store, fetch: fetch, signLibrary: signLibrary, installed: &installed, emit: emit)
         }
+    }
+
+    private static func rootfsComponents(_ path: String) -> [String] {
+        var text = path
+        while text.hasPrefix("./") { text.removeFirst(2) }
+        while text.hasPrefix("/") { text.removeFirst() }
+        var stack: [String] = []
+        for component in text.split(separator: "/").map(String.init) {
+            if component.isEmpty || component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(component)
+        }
+        if stack.count >= 2 && stack[0] == "var" && stack[1] == "jb" {
+            stack.removeFirst(2)
+        }
+        return stack
+    }
+
+    private static func symlinkTargetComponents(linkPath: String, target: String) -> [String] {
+        if target.hasPrefix("/") {
+            return rootfsComponents(target)
+        }
+        let linkComponents = rootfsComponents(linkPath)
+        var stack = Array(linkComponents.dropLast())
+        for component in target.split(separator: "/").map(String.init) {
+            if component.isEmpty || component == "." { continue }
+            if component == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(component)
+        }
+        return stack
+    }
+
+    private static func commandDirectoryPath(_ components: [String]) -> Bool {
+        guard components.count >= 2 else { return false }
+        let parent = components[components.count - 2]
+        return parent == "bin" || parent == "sbin"
+    }
+
+    private static func libraryFilePath(_ components: [String]) -> Bool {
+        guard let base = components.last, base.lowercased().hasSuffix(".dylib") else { return false }
+        return components.dropLast().contains("lib")
+    }
+
+    private static func isSafeRelativeComponents(_ components: [String]) -> Bool {
+        guard !components.isEmpty else { return false }
+        return components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\\") && !$0.contains("\0") }
+    }
+
+    private static func relativeLink(from directory: URL, to target: URL) -> String {
+        let from = directory.standardizedFileURL.pathComponents
+        let to = target.standardizedFileURL.pathComponents
+        var common = 0
+        while common < from.count && common < to.count && from[common] == to[common] {
+            common += 1
+        }
+        var parts = Array(repeating: "..", count: max(0, from.count - common))
+        if common < to.count {
+            parts.append(contentsOf: to[common...])
+        }
+        return parts.isEmpty ? "." : parts.joined(separator: "/")
     }
 
     private static func installPackage(
         _ pkg: KmPackage,
         store: KmStore,
         fetch: (URL) throws -> Data,
+        signLibrary: ((Data, String) throws -> Data)?,
         installed: inout [KmInstalledPackage],
         emit: (String, Bool) -> Void
     ) throws {
@@ -863,82 +1100,249 @@ enum Km {
         try store.ensureDirectory(store.temporaryDirectory)
         try store.ensureDirectory(store.binDirectory)
 
-        var newFiles: [String] = []
-        var commandName: String?
+        struct ExecutableFile {
+            let name: String
+            let data: Data
+        }
+        struct LibraryFile {
+            let name: String
+            let data: Data
+            let installName: String?
+        }
+        struct DataFile {
+            let components: [String]
+            let data: Data
+            let mode: UInt16
+        }
+        struct LinkFile {
+            let path: String
+            let target: String
+        }
 
-        if let executable = payload.executable {
+        var executables: [ExecutableFile] = []
+        var executableNames = Set<String>()
+        var libraries: [LibraryFile] = []
+        var libraryNames = Set<String>()
+        var dataFiles: [DataFile] = []
+        var links: [LinkFile] = []
+
+        for entry in payload.entries {
+            switch entry.kind {
+            case .symlink:
+                if let target = entry.symlinkTarget {
+                    links.append(LinkFile(path: entry.path, target: target))
+                }
+            case .regular:
+                guard let entryData = entry.data else { continue }
+                let components = rootfsComponents(entry.path)
+                guard isSafeRelativeComponents(components), let base = components.last else { continue }
+                if commandDirectoryPath(components), let executableData = KmDeb.machOExecutableSlice(from: entryData) {
+                    if executableNames.contains(base) { continue }
+                    executableNames.insert(base)
+                    executables.append(ExecutableFile(name: base, data: executableData))
+                } else if libraryFilePath(components) {
+                    if libraryNames.contains(base) { continue }
+                    libraryNames.insert(base)
+                    libraries.append(LibraryFile(
+                        name: base,
+                        data: entryData,
+                        installName: MachOProgram.installName(of: entryData)
+                    ))
+                } else {
+                    dataFiles.append(DataFile(components: components, data: entryData, mode: entry.mode))
+                }
+            }
+        }
+
+        var newFiles: [String] = []
+        var newFileSet = Set<String>()
+        func record(_ relative: String) {
+            if newFileSet.insert(relative).inserted {
+                newFiles.append(relative)
+            }
+        }
+
+        func destinationURL(for relative: String) -> URL {
+            store.fileURL(forRelativePath: relative)
+        }
+
+        func writeRegularFile(_ fileData: Data, to url: URL, permissions: Int) throws {
+            try store.ensureDirectory(url.deletingLastPathComponent())
+            if fm.fileExists(atPath: url.path) || (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                try? fm.removeItem(at: url)
+            }
+            do {
+                try fileData.write(to: url, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+            } catch {
+                throw KmError.message("could not install \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+
+        func createLink(at url: URL, to destination: String) throws {
+            try store.ensureDirectory(url.deletingLastPathComponent())
+            if fm.fileExists(atPath: url.path) || (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                try? fm.removeItem(at: url)
+            }
+            do {
+                try fm.createSymbolicLink(atPath: url.path, withDestinationPath: destination)
+            } catch {
+                throw KmError.message("could not create link \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+
+        var commandNames: [String] = []
+        for executable in executables.sorted(by: { $0.name < $1.name }) {
             guard isSafeFileName(executable.name) else {
                 throw KmError.message("bad executable name in \(pkg.package): \(executable.name)")
             }
-            let name = executable.name
-            let tempURL = store.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(name)")
-            let patchedURL = store.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-patched")
-            defer {
-                try? fm.removeItem(at: tempURL)
-                try? fm.removeItem(at: patchedURL)
-            }
-            try executable.data.write(to: tempURL, options: .atomic)
+            let relative = "bin/\(executable.name)"
+            var executableData = executable.data
             do {
-                _ = try MachOProgram.patchExecutable(inputURL: tempURL, outputURL: patchedURL, installName: name)
+                executableData = try MachOProgram.patchedLoadCommandsData(
+                    executableData,
+                    libraryDirectory: store.libDirectory.path
+                )
+            } catch MachOProgramError.noSpaceForLoadCommands {
+                // Keep the original when the header has no room for an added rpath.
             } catch {
-                throw KmError.message("\(name) cannot be used with the executable loader: \(error.localizedDescription)")
+                throw KmError.message("\(executable.name) cannot be prepared: \(error.localizedDescription)")
             }
-            let destination = store.binDirectory.appendingPathComponent(name)
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
-            }
-            do {
-                try fm.moveItem(at: tempURL, to: destination)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
-            } catch {
-                throw KmError.message("could not install \(name) into bin: \(error.localizedDescription)")
-            }
-            newFiles.append("bin/\(name)")
-            commandName = name
+            try writeRegularFile(executableData, to: destinationURL(for: relative), permissions: 0o755)
+            record(relative)
+            commandNames.append(executable.name)
         }
 
-        if !payload.libraries.isEmpty {
-            try store.ensureDirectory(store.libDirectory)
-            for library in payload.libraries {
-                guard isSafeFileName(library.name) else {
-                    continue
-                }
-                let destination = store.libDirectory.appendingPathComponent(library.name)
+        var libraryAliases: [(alias: String, target: String)] = []
+        for library in libraries.sorted(by: { $0.name < $1.name }) {
+            guard isSafeFileName(library.name) else { continue }
+            var libraryData = library.data
+            do {
+                libraryData = try MachOProgram.patchedLoadCommandsData(libraryData, libraryDirectory: store.libDirectory.path)
+            } catch {
+                throw KmError.message("\(library.name) cannot be used with the library loader: \(error.localizedDescription)")
+            }
+            if let signLibrary = signLibrary {
                 do {
-                    try library.data.write(to: destination, options: .atomic)
-                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destination.path)
+                    libraryData = try signLibrary(libraryData, library.name)
                 } catch {
-                    throw KmError.message("could not install library \(library.name): \(error.localizedDescription)")
+                    let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    throw KmError.message("could not sign \(library.name): \(message)")
                 }
-                newFiles.append("lib/\(library.name)")
+            }
+            try store.ensureDirectory(store.libDirectory)
+            let relative = "lib/\(library.name)"
+            try writeRegularFile(libraryData, to: destinationURL(for: relative), permissions: 0o755)
+            record(relative)
+            if let installName = library.installName {
+                let alias = (installName as NSString).lastPathComponent
+                if isSafeFileName(alias), alias != library.name, alias.lowercased().hasSuffix(".dylib") {
+                    libraryAliases.append((alias, library.name))
+                }
             }
         }
 
-        guard !newFiles.isEmpty else {
-            throw KmError.message("\(pkg.package) did not contain an arm64 executable or library")
+        for file in dataFiles {
+            guard isSafeRelativeComponents(file.components) else { continue }
+            let relative = file.components.joined(separator: "/")
+            let permissions = Int(file.mode & 0o777) == 0 ? 0o644 : Int(file.mode & 0o777)
+            try writeRegularFile(file.data, to: destinationURL(for: relative), permissions: permissions)
+            record(relative)
+        }
+
+        for link in links {
+            let linkComponents = rootfsComponents(link.path)
+            guard isSafeRelativeComponents(linkComponents), let linkName = linkComponents.last else { continue }
+            if commandDirectoryPath(linkComponents) {
+                let targetComponents = symlinkTargetComponents(linkPath: link.path, target: link.target)
+                guard let targetName = targetComponents.last, isSafeFileName(targetName), targetName != linkName else { continue }
+                let targetURL = destinationURL(for: "bin/\(targetName)")
+                if commandNames.contains(targetName) || fm.fileExists(atPath: targetURL.path) {
+                    let relative = "bin/\(linkName)"
+                    let linkURL = destinationURL(for: relative)
+                    let existingTarget = try? fm.destinationOfSymbolicLink(atPath: linkURL.path)
+                    if existingTarget != targetName {
+                        try createLink(at: linkURL, to: targetName)
+                    }
+                    record(relative)
+                    if !commandNames.contains(linkName) {
+                        commandNames.append(linkName)
+                    }
+                }
+            } else if libraryFilePath(linkComponents) {
+                let targetComponents = symlinkTargetComponents(linkPath: link.path, target: link.target)
+                guard let targetName = targetComponents.last, isSafeFileName(targetName), targetName != linkName else { continue }
+                let relative = "lib/\(linkName)"
+                let targetURL = destinationURL(for: "lib/\(targetName)")
+                if libraryNames.contains(targetName) || fm.fileExists(atPath: targetURL.path) {
+                    let linkURL = destinationURL(for: relative)
+                    if fm.fileExists(atPath: linkURL.path) { continue }
+                    try createLink(at: linkURL, to: targetName)
+                    record(relative)
+                }
+            } else {
+                let targetComponents = symlinkTargetComponents(linkPath: link.path, target: link.target)
+                guard isSafeRelativeComponents(targetComponents) else { continue }
+                let relative = linkComponents.joined(separator: "/")
+                let targetRelative = targetComponents.joined(separator: "/")
+                let linkURL = destinationURL(for: relative)
+                let targetURL = destinationURL(for: targetRelative)
+                if fm.fileExists(atPath: linkURL.path) { continue }
+                let destination = relativeLink(from: linkURL.deletingLastPathComponent(), to: targetURL)
+                try createLink(at: linkURL, to: destination)
+                record(relative)
+            }
+        }
+
+        for alias in libraryAliases {
+            let aliasURL = destinationURL(for: "lib/\(alias.alias)")
+            if fm.fileExists(atPath: aliasURL.path) { continue }
+            try createLink(at: aliasURL, to: alias.target)
+            record("lib/\(alias.alias)")
+        }
+
+        let shortName = KmIndex.shortPackageName(pkg.package)
+        let lowerCommands = Set(commandNames.map { $0.lowercased() })
+        if !shortName.isEmpty && !lowerCommands.contains(shortName) {
+            if let prefixed = commandNames.sorted().first(where: { $0.lowercased().hasPrefix(shortName + ".") }) {
+                let aliasURL = destinationURL(for: "bin/\(shortName)")
+                if !fm.fileExists(atPath: aliasURL.path) {
+                    try createLink(at: aliasURL, to: prefixed)
+                    record("bin/\(shortName)")
+                    commandNames.append(shortName)
+                }
+            }
         }
 
         if let oldIndex = installed.firstIndex(where: { $0.package.lowercased() == pkg.package.lowercased() }) {
             let old = installed.remove(at: oldIndex)
-            for relative in old.files where !newFiles.contains(relative) {
+            for relative in old.files where !newFileSet.contains(relative) {
                 try? fm.removeItem(at: store.fileURL(forRelativePath: relative))
             }
         }
+        let preferredNames = expectedNames.map { $0.lowercased() }
+        let primaryCommand: String? = preferredNames.compactMap { wanted in
+            commandNames.first(where: { $0.lowercased() == wanted })
+        }.first ?? (commandNames.count == 1 ? commandNames.first : nil)
         installed.append(KmInstalledPackage(
             package: pkg.package,
             name: pkg.name,
             version: pkg.version,
             architecture: pkg.architecture,
-            commandName: commandName,
+            commandName: primaryCommand,
             files: newFiles
         ))
         try store.saveInstalled(installed)
 
         let label = pkg.name ?? pkg.package
-        if let commandName = commandName {
+        if commandNames.count == 1, let commandName = commandNames.first {
             emit("Installed \(label) \(pkg.version) -> bin/\(commandName)", false)
-        } else {
+        } else if commandNames.count > 1 {
+            emit("Installed \(label) \(pkg.version) -> \(commandNames.count) commands in bin", false)
+        } else if !libraries.isEmpty {
             emit("Installed \(label) \(pkg.version) (libraries only)", false)
+        } else {
+            emit("Installed \(label) \(pkg.version) (files only)", false)
         }
     }
 
@@ -957,7 +1361,8 @@ enum Km {
         let fm = FileManager.default
         for relative in removed.files {
             let url = store.fileURL(forRelativePath: relative)
-            if fm.fileExists(atPath: url.path) {
+            let isLink = (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil
+            if fm.fileExists(atPath: url.path) || isLink {
                 do {
                     try fm.removeItem(at: url)
                 } catch {
