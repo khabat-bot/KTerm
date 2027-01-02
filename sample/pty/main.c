@@ -163,6 +163,21 @@ static int interrupt_entry(int argc, char **argv) {
     }
 }
 
+static int flood_entry(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    char buffer[1024];
+    for (size_t i = 0; i < sizeof(buffer); i += 2) {
+        buffer[i] = 'y';
+        buffer[i + 1] = '\n';
+    }
+    for (;;) {
+        if (write(STDOUT_FILENO, buffer, sizeof(buffer)) <= 0) {
+            return 2;
+        }
+    }
+}
+
 static void *interrupt_thread(void *argument) {
     (void)argument;
     sleep_milliseconds(100);
@@ -217,6 +232,27 @@ int main(void) {
     int interruptResult = kterm_run_guarded(interrupt_entry, 0, NULL, &interruptSignal);
     pthread_join(interrupter, NULL);
     check(interruptResult == -1 && interruptSignal == SIGINT, "Ctrl-C did not stop the program cleanly");
+
+    // A program flooding a pipe blocks in write(); Ctrl-C must still stop only
+    // that program and leave the process alive.
+    int floodPipe[2];
+    check(pipe(floodPipe) == 0, "pipe failed for flood test");
+    int savedStdout = dup(STDOUT_FILENO);
+    check(savedStdout >= 0, "dup of stdout failed");
+    check(dup2(floodPipe[1], STDOUT_FILENO) == STDOUT_FILENO, "dup2 for flood test failed");
+    close(floodPipe[1]);
+    pthread_t floodInterrupter;
+    check(pthread_create(&floodInterrupter, NULL, interrupt_thread, NULL) == 0, "pthread_create failed for flood");
+    int floodSignal = 0;
+    int floodResult = kterm_run_guarded(flood_entry, 0, NULL, &floodSignal);
+    pthread_join(floodInterrupter, NULL);
+    check(dup2(savedStdout, STDOUT_FILENO) == STDOUT_FILENO, "could not restore stdout after flood test");
+    close(savedStdout);
+    check(floodResult == -1 && floodSignal == SIGINT, "Ctrl-C did not stop a program flooding its output");
+    char floodDrain[4096];
+    while (read(floodPipe[0], floodDrain, sizeof(floodDrain)) > 0) {
+    }
+    close(floodPipe[0]);
 
     pid_t child = fork();
     if (child < 0) {

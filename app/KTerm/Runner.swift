@@ -139,14 +139,24 @@ private final class Session {
     private var pendingOutputBytes = 0
     private var outputFlushScheduled = false
     private var outputFlushing = false
-    private var outputOverflowed = false
+    private var outputFloodMode = false
+    private var outputTrimmed = false
+    private var outputEOF = false
+    private var lastOutputFlushNanoseconds: UInt64 = 0
     private var outputHandler: ((String) -> Void)?
     // Keep the main thread out of runaway output. Output that arrives faster
     // than the screen can draw is trimmed to the newest part, and flushes are
-    // rate limited while overflowing so touches (like Ctrl-C) stay responsive.
+    // rate limited while flooding so touches (like Ctrl-C) stay responsive.
     private let maxPendingOutputBytes = 256 * 1024
+    private let floodPendingOutputBytes = 8 * 1024
     private let floodOutputCharacters = 1024
-    private let floodFlushDelay = 0.05
+    private let floodFinalOutputCharacters = 4096
+    private let floodFlushDelay: TimeInterval = 0.05
+    private let floodFlushDelayNanoseconds: UInt64 = 50_000_000
+    private let outputRateWindowNanoseconds: UInt64 = 50_000_000
+    private let floodEnterBytes = 128 * 1024
+    private let floodExitBytes = 8 * 1024
+    private let floodReadDelay: TimeInterval = 0.005
 
     init(stdinWrite: Int32, stdoutRead: Int32) {
         self.stdinFd = stdinWrite
@@ -186,14 +196,37 @@ private final class Session {
         Thread.detachNewThread { [self] in
             var buffer = [UInt8](repeating: 0, count: 4096)
             var pending: [UInt8] = []
+            var windowStart = DispatchTime.now().uptimeNanoseconds
+            var windowBytes = 0
+            var pacingOutput = false
             while true {
                 let count = read(stdoutFd, &buffer, buffer.count)
                 if count > 0 {
+                    windowBytes += count
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let elapsed = now - windowStart
+                    if elapsed >= outputRateWindowNanoseconds {
+                        if pacingOutput {
+                            if windowBytes < floodExitBytes {
+                                pacingOutput = false
+                            }
+                        } else if windowBytes >= floodEnterBytes {
+                            pacingOutput = true
+                        }
+                        setOutputFloodMode(pacingOutput)
+                        windowStart = now
+                        windowBytes = 0
+                    }
                     pending.append(contentsOf: buffer[0..<count])
                     let split = splitIncompleteUTF8(pending)
                     pending = split.rest
                     if !split.text.isEmpty {
                         enqueueOutput(split.text)
+                    }
+                    if pacingOutput {
+                        // Let the pipe fill so a runaway program blocks in
+                        // write() instead of spinning and competing with the UI.
+                        Thread.sleep(forTimeInterval: floodReadDelay)
                     }
                 } else if count < 0 && errno == EINTR {
                     continue
@@ -218,32 +251,67 @@ private final class Session {
         }
     }
 
+    private func setOutputFloodMode(_ active: Bool) {
+        outputLock.lock()
+        outputFloodMode = active
+        if active {
+            trimPendingOutputLocked(limit: floodPendingOutputBytes)
+        }
+        outputLock.unlock()
+    }
+
+    private func trimPendingOutputLocked(limit: Int) {
+        while pendingOutputBytes > limit && pendingOutputChunks.count > 1 {
+            let removed = pendingOutputChunks.removeFirst()
+            pendingOutputBytes -= removed.utf8.count
+            outputTrimmed = true
+        }
+    }
+
     private func enqueueOutput(_ text: String) {
         guard !text.isEmpty else { return }
         let bytes = text.utf8.count
         var shouldSchedule = false
+        var flushDelay: TimeInterval = 0
         outputLock.lock()
         pendingOutputChunks.append(text)
         pendingOutputBytes += bytes
-        while pendingOutputBytes > maxPendingOutputBytes && pendingOutputChunks.count > 1 {
-            let removed = pendingOutputChunks.removeFirst()
-            pendingOutputBytes -= removed.utf8.count
-            outputOverflowed = true
+        if pendingOutputBytes > maxPendingOutputBytes {
+            outputTrimmed = true
+            outputFloodMode = true
         }
+        let limit = outputFloodMode ? floodPendingOutputBytes : maxPendingOutputBytes
+        trimPendingOutputLocked(limit: limit)
         if !outputFlushScheduled && !outputFlushing {
             outputFlushScheduled = true
             shouldSchedule = true
+            if outputFloodMode || outputTrimmed {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if lastOutputFlushNanoseconds > 0 && now > lastOutputFlushNanoseconds {
+                    let elapsed = now - lastOutputFlushNanoseconds
+                    if elapsed < floodFlushDelayNanoseconds {
+                        flushDelay = Double(floodFlushDelayNanoseconds - elapsed) / 1_000_000_000.0
+                    }
+                }
+            }
         }
         outputLock.unlock()
         if shouldSchedule {
-            DispatchQueue.main.async { [weak self] in
-                self?.flushOutput(immediate: false)
+            if flushDelay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + flushDelay) { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
             }
         }
     }
 
     private func flushPendingOutputBeforeDrain() {
         outputLock.lock()
+        outputEOF = true
         let hasPending = !pendingOutputChunks.isEmpty
         outputLock.unlock()
         guard hasPending else { return }
@@ -260,28 +328,35 @@ private final class Session {
         }
         outputFlushing = true
         outputFlushScheduled = false
-        let overflowed = outputOverflowed
-        outputOverflowed = false
+        let eof = outputEOF
+        let flood = outputFloodMode || outputTrimmed
+        outputTrimmed = false
         var text = pendingOutputChunks.joined()
         pendingOutputChunks.removeAll(keepingCapacity: true)
         pendingOutputBytes = 0
-        if overflowed && !text.isEmpty {
-            text = String(text.suffix(floodOutputCharacters))
+        if flood && !text.isEmpty {
+            let keep = (immediate || eof) ? floodFinalOutputCharacters : floodOutputCharacters
+            text = String(text.suffix(keep))
         }
         let handler = outputHandler
+        let didFlush = !text.isEmpty
         outputLock.unlock()
 
-        if !text.isEmpty {
+        if didFlush {
             handler?(text)
         }
 
         outputLock.lock()
         outputFlushing = false
+        if didFlush {
+            lastOutputFlushNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
         let hasMore = !pendingOutputChunks.isEmpty
-        let overflowNow = outputOverflowed
+        let floodNow = outputFloodMode || outputTrimmed
+        let eofNow = outputEOF
         if hasMore && !outputFlushScheduled {
             outputFlushScheduled = true
-            let delay = (overflowed || overflowNow) && !immediate ? floodFlushDelay : 0
+            let delay = (flood || floodNow) && !immediate && !eofNow ? floodFlushDelay : 0
             outputLock.unlock()
             if delay > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
