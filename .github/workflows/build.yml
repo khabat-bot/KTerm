@@ -160,6 +160,12 @@ jobs:
           codesign --force --sign - build/patch-patched
           codesign --verify --verbose build/patch-patched
 
+          # An arm64 macOS executable (like one from tcc) must be retargeted to iOS.
+          xcrun --sdk macosx clang -arch arm64 -O2 sample/tcc/phone_hello.c -o build/patch-macos-input
+          xcrun vtool -show-build build/patch-macos-input | grep -q "platform MACOS"
+          build/macho-test build/patch-macos-input build/patch-macos-patched
+          xcrun vtool -show-build build/patch-macos-patched | grep -q "platform IOS"
+
       - name: Build sample guest IPA
         run: |
           set -euo pipefail

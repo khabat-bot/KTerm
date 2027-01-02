@@ -2572,7 +2572,7 @@ final class ConsoleModel {
             }
         } else {
             lines.append("Check that the file is an arm64 iOS program or dylib built for this phone.")
-            lines.append("A file built for a Mac, the simulator, or another CPU cannot load.")
+            lines.append("A file built for another CPU or the simulator cannot load.")
             lines.append("If the file name is wrong, type ls to see the files in Documents.")
         }
 

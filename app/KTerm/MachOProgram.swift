@@ -65,6 +65,12 @@ enum MachOProgram {
     private static let lcLazyLoadDylib: UInt32 = 0x20
     private static let lcRpath: UInt32 = 0x8000001c
     private static let lcLoadDylinker: UInt32 = 0xe
+    private static let lcVersionMinMacOSX: UInt32 = 0x24
+    private static let lcVersionMinIPhoneOS: UInt32 = 0x25
+    private static let lcBuildVersion: UInt32 = 0x32
+    private static let platformMacOS: UInt32 = 1
+    private static let platformIOS: UInt32 = 2
+    private static let iosMinimumVersion: UInt32 = 16 << 16
     private static let segmentCommandSize = 72
     private static let sectionSize = 80
     private static let dylibCommandSize = 24
@@ -255,6 +261,24 @@ enum MachOProgram {
                 if path.hasPrefix("/var/jb") {
                     // Drop jailbreak rpaths; the Documents/lib rpath replaces them.
                     continue
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            case lcBuildVersion:
+                // tcc on iOS writes an arm64 executable marked as macOS. Point
+                // it at iOS so dyld will load the patched copy on the phone.
+                if raw.count >= 24, readU32(raw, 8) == platformMacOS {
+                    writeU32(&raw, 8, platformIOS)
+                    writeU32(&raw, 12, iosMinimumVersion)
+                    writeU32(&raw, 16, iosMinimumVersion)
+                }
+                rebuilt.append(contentsOf: raw)
+                commandCount += 1
+            case lcVersionMinMacOSX:
+                if raw.count >= 16 {
+                    writeU32(&raw, 0, lcVersionMinIPhoneOS)
+                    writeU32(&raw, 8, iosMinimumVersion)
+                    writeU32(&raw, 12, iosMinimumVersion)
                 }
                 rebuilt.append(contentsOf: raw)
                 commandCount += 1

@@ -446,6 +446,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     // [committedLength ..< inputStart)   prompt
     // [inputStart ..< end)               the editable input line
     private var committedLength = 0
+    private var committedNewlines = 0
     private var promptLength = 0
     private var tailAttached = false
     private var tailDetached = false
@@ -455,6 +456,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private let maxOutputChars = 100_000
     private let floodMaxOutputChars = 6_000
+    private let maxOutputLines = 3_000
     private let maxInputUnits = 8_000
     private var stickToBottom = true
     private var scrollScheduled = false
@@ -483,6 +485,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var interactiveMode = false
     private var savedInteractiveStorage: NSAttributedString?
     private var savedCommittedLength = 0
+    private var savedCommittedNewlines = 0
     private var savedStickToBottom = true
     private var pendingInteractiveRender = false
 
@@ -997,6 +1000,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             storage.deleteCharacters(in: NSRange(location: committedLength, length: storage.length - committedLength))
         } else if committedLength > storage.length {
             committedLength = storage.length
+            committedNewlines = newlineCount(in: storage.string)
         }
         let promptAttr = styledPrompt(prompt)
         let inputAttr = NSAttributedString(string: input, attributes: inputAttributes)
@@ -1044,6 +1048,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             isMutatingText = false
         } else if committedLength > storage.length {
             committedLength = storage.length
+            committedNewlines = newlineCount(in: storage.string)
         }
         promptLength = 0
         tailAttached = false
@@ -1101,6 +1106,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
             savedInteractiveStorage = NSAttributedString(attributedString: textView.textStorage)
             savedCommittedLength = committedLength
+            savedCommittedNewlines = committedNewlines
             savedStickToBottom = stickToBottom
             interactiveMode = true
             pendingInteractiveRender = false
@@ -1108,6 +1114,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             isMutatingText = true
             textView.textStorage.setAttributedString(NSAttributedString())
             committedLength = 0
+            committedNewlines = 0
             promptLength = 0
             tailAttached = false
             isMutatingText = false
@@ -1135,6 +1142,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
                 textView.textStorage.deleteCharacters(in: NSRange(location: savedLength, length: textView.textStorage.length - savedLength))
             }
             committedLength = savedLength
+            committedNewlines = savedCommittedNewlines
             promptLength = 0
             tailAttached = false
             tailDetached = false
@@ -1244,6 +1252,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         textView.textStorage.setAttributedString(result)
         textView.textStorage.endEditing()
         committedLength = textView.textStorage.length
+        committedNewlines = 0
         promptLength = 0
         tailAttached = false
         isMutatingText = false
@@ -1271,6 +1280,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
+        committedNewlines = 0
         promptLength = 0
         tailAttached = false
         isMutatingText = false
@@ -1905,6 +1915,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         collapseSelectionForAction()
         resetHistoryPosition()
         stickToBottom = true
+        if model.isProgramRunning {
+            model.interrupt()
+            ensureFirstResponder()
+            return
+        }
         detachTailForAction()
         model.interrupt()
         attachFreshTail()
@@ -2190,6 +2205,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         isMutatingText = true
         textView.textStorage.setAttributedString(NSAttributedString())
         committedLength = 0
+        committedNewlines = 0
         promptLength = 0
         tailAttached = false
         isMutatingText = false
@@ -2655,12 +2671,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         let wasAtBottom = stickToBottom
         let insertionPoint = committedLength
         let delta = attributed.length
+        let addedNewlines = newlineCount(in: attributed.string)
 
         isMutatingText = true
         storage.beginEditing()
         storage.insert(attributed, at: insertionPoint)
         storage.endEditing()
         committedLength += delta
+        committedNewlines += addedNewlines
 
         if tailAttached {
             var desired = oldSelection
@@ -2692,12 +2710,30 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
     }
 
+    private func newlineCount(in text: String) -> Int {
+        var count = 0
+        for byte in text.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
     private func trimOutputIfNeeded(limit: Int? = nil) {
         guard !hasActiveSelection else { return }
         let cap = limit ?? maxOutputChars
-        guard committedLength > cap else { return }
-        let target = cap / 2
-        let dropCount = committedLength - target
+        let overChars = committedLength > cap
+        let overLines = committedNewlines > maxOutputLines
+        guard overChars || overLines else { return }
+        var dropCount = overChars ? committedLength - cap / 2 : 0
+        if overLines {
+            // Drop roughly enough characters to bring the line count down by half.
+            let surplus = committedNewlines - maxOutputLines / 2
+            if surplus > 0 {
+                let proportion = min(1.0, Double(surplus) / Double(max(1, committedNewlines)))
+                dropCount = max(dropCount, Int(Double(committedLength) * proportion))
+            }
+        }
+        dropCount = max(1, min(dropCount, max(0, committedLength - 1)))
         let ns = textView.textStorage.string as NSString
         let searchRange = NSRange(location: 0, length: min(dropCount, ns.length))
         // Delete up to the newest newline in the dropped prefix; searching
@@ -2709,12 +2745,14 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         }
         removeLength = max(0, min(removeLength, committedLength))
         guard removeLength > 0 else { return }
+        let removedNewlines = newlineCount(in: ns.substring(with: NSRange(location: 0, length: removeLength)))
         let savedCursor = currentCursorOffset()
         isMutatingText = true
         textView.textStorage.beginEditing()
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
         textView.textStorage.endEditing()
         committedLength -= removeLength
+        committedNewlines = max(0, committedNewlines - removedNewlines)
         if tailAttached {
             lastCursorOffset = savedCursor
             setSelection(NSRange(location: committedLength + promptLength + savedCursor, length: 0))
