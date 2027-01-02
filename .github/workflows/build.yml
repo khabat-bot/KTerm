@@ -74,6 +74,9 @@ jobs:
           build/pty-test
 
       - name: Build app and unsigned IPA
+        env:
+          KTERM_BUILD_NUMBER: ${{ github.run_number }}
+          KTERM_BUILD_ATTEMPT: ${{ github.run_attempt }}
         run: bash scripts/build.sh
 
       - name: Build tinycc for arm64 iOS
@@ -240,6 +243,11 @@ jobs:
           test -f build/KTerm.app/tcc/libc.tbd
           du -sh build/KTerm.app build/KTerm.ipa
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' build/KTerm.app/Info.plist
+          VERSION="$(cat build/VERSION)"
+          test -n "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :KTermBuildVersion' build/KTerm.app/Info.plist)" = "$VERSION"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/KTerm.app/Info.plist
+          echo "App version: $VERSION"
           ls -l build/KTerm.app/Assets.car
           unzip -l build/KTerm.ipa
           file build/KTerm.app/KTerm
@@ -261,6 +269,7 @@ jobs:
             echo ""
             echo "| Item | Result |"
             echo "| --- | --- |"
+            echo "| Version | \`$(cat build/VERSION)\` |"
             echo "| App | \`KTerm.ipa\` - arm64 iOS app, ad-hoc signed (unsigned IPA, no Apple ID) |"
             echo "| Sample dylib | \`hello.dylib\` - arm64 iOS dylib, exports \`kterm_main\` |"
             echo "| Sample dylib signing | ${SAMPLE_SIGNING} |"

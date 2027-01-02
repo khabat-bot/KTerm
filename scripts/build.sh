@@ -11,6 +11,18 @@ APP_NAME="KTerm"
 MIN_IOS="16.0"
 ARCH="arm64"
 
+BASE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/app/KTerm/Info.plist")"
+BUILD_COMMIT="$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"
+if [ -n "${KTERM_BUILD_NUMBER:-}" ]; then
+  BUILD_NUMBER="$KTERM_BUILD_NUMBER"
+  if [ -n "${KTERM_BUILD_ATTEMPT:-}" ] && [ "$KTERM_BUILD_ATTEMPT" != "1" ]; then
+    BUILD_NUMBER="$BUILD_NUMBER.$KTERM_BUILD_ATTEMPT"
+  fi
+else
+  BUILD_NUMBER="$(date -u +%y%m%d%H%M%S)"
+fi
+BUILD_VERSION="$BASE_VERSION (build $BUILD_NUMBER, $BUILD_COMMIT)"
+
 if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
   echo "error: iPhoneOS SDK not found. Install Xcode and its iOS platform on a Mac." >&2
   exit 1
@@ -165,6 +177,10 @@ echo "==> Building a clang-built probe dylib"
 
 echo "==> Copying Info.plist"
 cp "$ROOT/app/KTerm/Info.plist" "$APP/Info.plist"
+plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Info.plist"
+plutil -replace KTermBuildVersion -string "$BUILD_VERSION" "$APP/Info.plist"
+printf '%s\n' "$BUILD_VERSION" > "$BUILD_DIR/VERSION"
+echo "==> Version: $BUILD_VERSION"
 
 echo "==> Building app icon asset catalog"
 CATALOG="$BUILD_DIR/Assets.xcassets"

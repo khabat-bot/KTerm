@@ -454,11 +454,12 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
     private var lastCursorOffset = 0
 
     private let maxOutputChars = 100_000
+    private let floodMaxOutputChars = 6_000
     private let maxInputUnits = 8_000
     private var stickToBottom = true
     private var scrollScheduled = false
 
-    private var queuedOutput: [(text: String, style: TerminalOutputStyle)] = []
+    private var queuedOutput: [(text: String, style: TerminalOutputStyle, flood: Bool)] = []
     private var queuedOutputChars = 0
     private var pendingTailRefresh = false
     private var pendingAnsiReset = false
@@ -500,8 +501,8 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         buildViews()
         buildLayout()
 
-        model.onAppend = { [weak self] text, style in
-            self?.appendOutput(text, style: style)
+        model.onAppend = { [weak self] text, style, flood in
+            self?.appendOutput(text, style: style, flood: flood)
         }
         model.onClear = { [weak self] in
             self?.handleModelClear()
@@ -1672,7 +1673,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             queuedOutput.removeAll(keepingCapacity: true)
             queuedOutputChars = 0
             for item in items {
-                appendOutputNow(item.text, style: item.style)
+                appendOutputNow(item.text, style: item.style, flood: item.flood)
             }
         }
         if pendingTailRefresh {
@@ -1686,8 +1687,7 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         syncCopyMenu()
     }
 
-    private func trimQueuedOutput() {
-        let limit = maxOutputChars
+    private func trimQueuedOutput(limit: Int) {
         while queuedOutputChars > limit && queuedOutput.count > 1 {
             let removed = queuedOutput.removeFirst()
             queuedOutputChars -= removed.text.utf16.count
@@ -2621,28 +2621,30 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     // MARK: - Output
 
-    private func appendOutput(_ text: String, style: TerminalOutputStyle) {
+    private func appendOutput(_ text: String, style: TerminalOutputStyle, flood: Bool = false) {
         guard !text.isEmpty, !interactiveMode else { return }
         if hasActiveSelection {
-            queuedOutput.append((text: text, style: style))
+            queuedOutput.append((text: text, style: style, flood: flood))
             queuedOutputChars += text.utf16.count
-            if queuedOutputChars > maxOutputChars {
-                trimQueuedOutput()
+            let limit = flood ? floodMaxOutputChars : maxOutputChars
+            if queuedOutputChars > limit {
+                trimQueuedOutput(limit: limit)
             }
             return
         }
-        appendOutputNow(text, style: style)
+        appendOutputNow(text, style: style, flood: flood)
     }
 
-    private func appendOutputNow(_ text: String, style: TerminalOutputStyle) {
+    private func appendOutputNow(_ text: String, style: TerminalOutputStyle, flood: Bool = false) {
         guard !text.isEmpty else { return }
         if interactiveMode { return }
         if style != .normal {
             ansiRenderer.reset()
         }
+        let limit = flood ? floodMaxOutputChars : maxOutputChars
         let boundedText: String
-        if text.utf16.count > maxOutputChars {
-            boundedText = String(text.suffix(maxOutputChars / 2))
+        if text.utf16.count > limit {
+            boundedText = String(text.suffix(limit / 2))
         } else {
             boundedText = text
         }
@@ -2683,17 +2685,18 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
             }
         }
         isMutatingText = false
-        trimOutputIfNeeded()
+        trimOutputIfNeeded(limit: limit)
         syncCopyMenu()
         if wasAtBottom && !hasActiveSelection {
             scheduleScrollToBottom()
         }
     }
 
-    private func trimOutputIfNeeded() {
+    private func trimOutputIfNeeded(limit: Int? = nil) {
         guard !hasActiveSelection else { return }
-        guard committedLength > maxOutputChars else { return }
-        let target = maxOutputChars / 2
+        let cap = limit ?? maxOutputChars
+        guard committedLength > cap else { return }
+        let target = cap / 2
         let dropCount = committedLength - target
         let ns = textView.textStorage.string as NSString
         let searchRange = NSRange(location: 0, length: min(dropCount, ns.length))
@@ -2706,7 +2709,9 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
         guard removeLength > 0 else { return }
         let savedCursor = currentCursorOffset()
         isMutatingText = true
+        textView.textStorage.beginEditing()
         textView.textStorage.deleteCharacters(in: NSRange(location: 0, length: removeLength))
+        textView.textStorage.endEditing()
         committedLength -= removeLength
         if tailAttached {
             lastCursorOffset = savedCursor

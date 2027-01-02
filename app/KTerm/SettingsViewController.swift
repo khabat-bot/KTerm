@@ -128,12 +128,20 @@ final class SettingsViewController: UIViewController {
         noteLabel.textColor = secondaryColor
         noteLabel.numberOfLines = 0
 
-        let content = UIStackView(arrangedSubviews: [fontCard, previewTitle, previewCard, noteLabel])
+        let versionLabel = UILabel()
+        versionLabel.text = "KTerm \(KTermBuildInfo.version)"
+        versionLabel.font = UIFont.systemFont(ofSize: 13)
+        versionLabel.textColor = secondaryColor
+        versionLabel.numberOfLines = 0
+        versionLabel.accessibilityLabel = "App version \(KTermBuildInfo.version)"
+
+        let content = UIStackView(arrangedSubviews: [fontCard, previewTitle, previewCard, noteLabel, versionLabel])
         content.axis = .vertical
         content.spacing = 12
         content.setCustomSpacing(24, after: fontCard)
         content.setCustomSpacing(8, after: previewTitle)
         content.setCustomSpacing(16, after: previewCard)
+        content.setCustomSpacing(20, after: noteLabel)
         content.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(content)
 

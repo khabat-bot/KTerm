@@ -35,6 +35,18 @@ static int g_fallback_tty_active = 0;
 static int g_fallback_rows = 24;
 static int g_fallback_columns = 80;
 
+__attribute__((constructor))
+static void kterm_install_base_signal_handlers(void) {
+    // KTerm stops programs by sending SIGINT to the loaded program's thread.
+    // A stray SIGINT or SIGPIPE must never terminate the app itself.
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_IGN;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGPIPE, &action, NULL);
+}
+
 static void kterm_program_exit(int status) {
     if (!g_program_active) {
         // An exit handler from an unloaded program image can run during

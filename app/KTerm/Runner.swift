@@ -50,6 +50,18 @@ private func kterm_program_clear_forced_tty()
 @discardableResult
 private func kterm_rebind_program_exit(_ imageHeader: UnsafeRawPointer?) -> Int32
 
+enum KTermBuildInfo {
+    static var version: String {
+        if let value = Bundle.main.object(forInfoDictionaryKey: "KTermBuildVersion") as? String,
+           !value.isEmpty {
+            return value
+        }
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "\(short) (build \(build))"
+    }
+}
+
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
 
@@ -143,7 +155,7 @@ private final class Session {
     private var outputTrimmed = false
     private var outputEOF = false
     private var lastOutputFlushNanoseconds: UInt64 = 0
-    private var outputHandler: ((String) -> Void)?
+    private var outputHandler: ((String, Bool) -> Void)?
     // Keep the main thread out of runaway output. Output that arrives faster
     // than the screen can draw is trimmed to the newest part, and flushes are
     // rate limited while flooding so touches (like Ctrl-C) stay responsive.
@@ -189,7 +201,7 @@ private final class Session {
         }
     }
 
-    func startReader(onText: @escaping (String) -> Void) {
+    func startReader(onText: @escaping (String, Bool) -> Void) {
         outputLock.lock()
         outputHandler = onText
         outputLock.unlock()
@@ -343,7 +355,7 @@ private final class Session {
         outputLock.unlock()
 
         if didFlush {
-            handler?(text)
+            handler?(text, flood)
         }
 
         outputLock.lock()
@@ -603,7 +615,7 @@ private final class EnvironmentGuard {
 }
 
 final class ConsoleModel {
-    var onAppend: ((String, TerminalOutputStyle) -> Void)?
+    var onAppend: ((String, TerminalOutputStyle, Bool) -> Void)?
     var onClear: (() -> Void)?
     var onRunningChange: ((Bool) -> Void)?
     var onPromptChange: (() -> Void)?
@@ -683,7 +695,7 @@ final class ConsoleModel {
 
     func start() {
         let flags = readRuntimeFlags()
-        var text = "KTerm 0.2.0\n"
+        var text = "KTerm \(KTermBuildInfo.version)\n"
         text += describeFlags(flags) + "\n\n"
         text += "Type help for commands. The current folder is Documents.\n"
         text += "Put arm64 programs in Documents/bin, or compile C with cc (Files app > On My iPhone > KTerm).\n\n"
@@ -694,7 +706,7 @@ final class ConsoleModel {
     // Runs output through a screen buffer once a program emits escape
     // sequences. When it enters the alternate screen (vim, nano), the view
     // switches to the screen buffer and starts forwarding raw keys.
-    private func handleProgramOutput(_ text: String) {
+    private func handleProgramOutput(_ text: String, flood: Bool = false) {
         if let emulator = interactiveEmulator {
             emulator.feed(text)
             if let response = emulator.takeResponses() {
@@ -710,7 +722,7 @@ final class ConsoleModel {
                 scheduleInteractiveRender()
                 return
             }
-            appendOutput(text)
+            appendOutput(text, flood: flood)
             return
         }
         if text.contains("\u{1b}") {
@@ -727,10 +739,10 @@ final class ConsoleModel {
                 scheduleInteractiveRender()
                 return
             }
-            appendOutput(text)
+            appendOutput(text, flood: flood)
             return
         }
-        appendOutput(text)
+        appendOutput(text, flood: flood)
     }
 
     private func scheduleInteractiveRender() {
@@ -2188,8 +2200,8 @@ final class ConsoleModel {
             }
         }
 
-        current.startReader { [weak self] text in
-            self?.handleProgramOutput(text)
+        current.startReader { [weak self] text, flood in
+            self?.handleProgramOutput(text, flood: flood)
         }
 
         let args = argv.isEmpty ? [fileName] : argv
@@ -2380,8 +2392,8 @@ final class ConsoleModel {
             self.appendLine("Calling entry symbol: \(entrySymbolName)")
         }
 
-        current.startReader { [weak self] text in
-            self?.appendOutput(text)
+        current.startReader { [weak self] text, flood in
+            self?.appendOutput(text, flood: flood)
         }
 
         let args = ["kterm", fileName]
@@ -2495,12 +2507,12 @@ final class ConsoleModel {
 
     // MARK: - Output
 
-    private func emit(_ text: String, style: TerminalOutputStyle = .normal) {
+    private func emit(_ text: String, style: TerminalOutputStyle = .normal, flood: Bool = false) {
         if Thread.isMainThread {
-            onAppend?(text, style)
+            onAppend?(text, style, flood)
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.onAppend?(text, style)
+                self?.onAppend?(text, style, flood)
             }
         }
     }
@@ -2514,8 +2526,8 @@ final class ConsoleModel {
     }
 
     // Background threads can call this; it hops to the main thread.
-    private func appendOutput(_ text: String) {
-        emit(text)
+    private func appendOutput(_ text: String, flood: Bool = false) {
+        emit(text, flood: flood)
     }
 
     private func appendLine(_ text: String) {
