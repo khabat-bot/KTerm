@@ -155,6 +155,21 @@ static int winch_entry(int argc, char **argv) {
     return g_test_winch ? 0 : 3;
 }
 
+static int interrupt_entry(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    for (;;) {
+        sleep_milliseconds(10);
+    }
+}
+
+static void *interrupt_thread(void *argument) {
+    (void)argument;
+    sleep_milliseconds(100);
+    kterm_interrupt_program();
+    return NULL;
+}
+
 int main(void) {
     int master = -1;
     int slave = -1;
@@ -193,6 +208,15 @@ int main(void) {
         snprintf(message, sizeof(message), "resize thread did not update pty size: %u x %u", size.ws_row, size.ws_col);
         fail(message);
     }
+
+    // SIGINT stops the running entry and returns to the caller without
+    // taking the test process down.
+    pthread_t interrupter;
+    check(pthread_create(&interrupter, NULL, interrupt_thread, NULL) == 0, "pthread_create failed for SIGINT");
+    int interruptSignal = 0;
+    int interruptResult = kterm_run_guarded(interrupt_entry, 0, NULL, &interruptSignal);
+    pthread_join(interrupter, NULL);
+    check(interruptResult == -1 && interruptSignal == SIGINT, "Ctrl-C did not stop the program cleanly");
 
     pid_t child = fork();
     if (child < 0) {

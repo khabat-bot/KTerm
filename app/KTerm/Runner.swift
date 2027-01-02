@@ -2045,14 +2045,23 @@ final class ConsoleModel {
         let savedOut = dup(1)
         let savedErr = dup(2)
 
-        func restoreFileDescriptors() {
-            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
-            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
-            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        func restoreFileDescriptors(closeSaved: Bool) {
+            if savedIn >= 0 {
+                dup2(savedIn, 0)
+                if closeSaved { close(savedIn) }
+            }
+            if savedOut >= 0 {
+                dup2(savedOut, 1)
+                if closeSaved { close(savedOut) }
+            }
+            if savedErr >= 0 {
+                dup2(savedErr, 2)
+                if closeSaved { close(savedErr) }
+            }
         }
 
         guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
-            restoreFileDescriptors()
+            restoreFileDescriptors(closeSaved: true)
             if stdinRead >= 0 { close(stdinRead) }
             if stdinWrite >= 0 { close(stdinWrite) }
             if inputMaster >= 0 { close(inputMaster) }
@@ -2132,16 +2141,20 @@ final class ConsoleModel {
             fflush(stderr)
         }
 
-        restoreFileDescriptors()
+        restoreFileDescriptors(closeSaved: false)
         current.closeStdinIfNeeded()
         _ = current.drained.wait(timeout: .now() + 2.0)
-        dlclose(handle)
+        if crashSignal == 0 {
+            dlclose(handle)
+        }
+        restoreFileDescriptors(closeSaved: true)
 
+        let exitStatus: Int32 = crashSignal == SIGINT ? 128 + SIGINT : returnCode
         DispatchQueue.main.async {
             self.endInteractiveMode()
             self.appendLine("")
             if crashSignal == SIGINT {
-                self.appendLine("[Program stopped by Ctrl-C]")
+                self.appendLine("[Program stopped by Ctrl-C (exit status \(exitStatus))]")
             } else if crashSignal != 0 {
                 self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
             } else {
@@ -2247,14 +2260,23 @@ final class ConsoleModel {
         let savedOut = dup(1)
         let savedErr = dup(2)
 
-        func restoreFileDescriptors() {
-            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
-            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
-            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        func restoreFileDescriptors(closeSaved: Bool) {
+            if savedIn >= 0 {
+                dup2(savedIn, 0)
+                if closeSaved { close(savedIn) }
+            }
+            if savedOut >= 0 {
+                dup2(savedOut, 1)
+                if closeSaved { close(savedOut) }
+            }
+            if savedErr >= 0 {
+                dup2(savedErr, 2)
+                if closeSaved { close(savedErr) }
+            }
         }
 
         guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
-            restoreFileDescriptors()
+            restoreFileDescriptors(closeSaved: true)
             close(stdinPipe.read)
             close(stdinPipe.write)
             close(outPipe.read)
@@ -2305,15 +2327,19 @@ final class ConsoleModel {
             fflush(stderr)
         }
 
-        restoreFileDescriptors()
+        restoreFileDescriptors(closeSaved: false)
         current.closeStdinIfNeeded()
         _ = current.drained.wait(timeout: .now() + 2.0)
-        dlclose(handle)
+        if crashSignal == 0 {
+            dlclose(handle)
+        }
+        restoreFileDescriptors(closeSaved: true)
 
+        let exitStatus: Int32 = crashSignal == SIGINT ? 128 + SIGINT : returnCode
         DispatchQueue.main.async {
             self.appendLine("")
             if crashSignal == SIGINT {
-                self.appendLine("[Program stopped by Ctrl-C]")
+                self.appendLine("[Program stopped by Ctrl-C (exit status \(exitStatus))]")
             } else if crashSignal != 0 {
                 self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
             } else {

@@ -29,19 +29,45 @@ static volatile sig_atomic_t g_exit_status = 0;
 static volatile sig_atomic_t g_program_active = 0;
 static volatile sig_atomic_t g_pending_interrupt = 0;
 static pthread_t g_program_thread;
+static pthread_mutex_t g_interrupt_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int g_fallback_tty_active = 0;
 static int g_fallback_rows = 24;
 static int g_fallback_columns = 80;
 
 static void kterm_program_exit(int status) {
+    if (!g_program_active) {
+        // An exit handler from an unloaded program image can run during
+        // dlclose(); do not let it terminate KTerm.
+        return;
+    }
+    if (!pthread_equal(pthread_self(), g_program_thread)) {
+        g_exit_status = status;
+        g_exit_requested = 1;
+        kterm_interrupt_program();
+        return;
+    }
     fflush(NULL);
     g_exit_status = status;
     g_exit_requested = 1;
-    if (g_program_active) {
-        siglongjmp(g_jmp, 1);
-    }
-    _exit(status);
+    siglongjmp(g_jmp, 1);
+}
+
+static int kterm_program_atexit(void (*function)(void)) {
+    (void)function;
+    return 0;
+}
+
+static int kterm_program_cxa_atexit(void (*function)(void *), void *argument, void *dso) {
+    (void)function;
+    (void)argument;
+    (void)dso;
+    return 0;
+}
+
+static void kterm_program_tlv_atexit(void (*function)(void *), void *argument) {
+    (void)function;
+    (void)argument;
 }
 
 int kterm_rebind_program_exit(const void *imageHeader) {
@@ -50,6 +76,9 @@ int kterm_rebind_program_exit(const void *imageHeader) {
     }
     void *realExit = dlsym(RTLD_DEFAULT, "exit");
     void *realUnderscoreExit = dlsym(RTLD_DEFAULT, "_exit");
+    void *realAtexit = dlsym(RTLD_DEFAULT, "atexit");
+    void *realCxaAtexit = dlsym(RTLD_DEFAULT, "__cxa_atexit");
+    void *realTlvAtexit = dlsym(RTLD_DEFAULT, "__tlv_atexit");
     if (realExit != NULL) {
         litehook_rebind_symbol((const mach_header_u *)imageHeader, realExit,
                                (void *)kterm_program_exit, NULL);
@@ -57,6 +86,21 @@ int kterm_rebind_program_exit(const void *imageHeader) {
     if (realUnderscoreExit != NULL) {
         litehook_rebind_symbol((const mach_header_u *)imageHeader, realUnderscoreExit,
                                (void *)kterm_program_exit, NULL);
+    }
+    // Keep program cleanup handlers out of libc's atexit list: KTerm returns
+    // from the program's exit() itself, so otherwise dlclose() would run
+    // close_stdout() and other handlers against KTerm's restored descriptors.
+    if (realAtexit != NULL) {
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realAtexit,
+                               (void *)kterm_program_atexit, NULL);
+    }
+    if (realCxaAtexit != NULL) {
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realCxaAtexit,
+                               (void *)kterm_program_cxa_atexit, NULL);
+    }
+    if (realTlvAtexit != NULL) {
+        litehook_rebind_symbol((const mach_header_u *)imageHeader, realTlvAtexit,
+                               (void *)kterm_program_tlv_atexit, NULL);
     }
     return 0;
 }
@@ -67,11 +111,23 @@ static void kterm_crash_handler(int sig) {
 }
 
 void kterm_interrupt_program(void) {
-    if (g_program_active) {
-        pthread_kill(g_program_thread, SIGINT);
-    } else {
+    pthread_mutex_lock(&g_interrupt_mutex);
+    if (!g_program_active) {
         g_pending_interrupt = 1;
+        pthread_mutex_unlock(&g_interrupt_mutex);
+        return;
     }
+    // A program may have installed its own SIGINT handler or reset it while
+    // running. Restore KTerm's handler so Ctrl-C always unwinds only the
+    // program instead of falling through to the default process-killing action.
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = kterm_crash_handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_ONSTACK | SA_NODEFER;
+    sigaction(SIGINT, &action, NULL);
+    pthread_kill(g_program_thread, SIGINT);
+    pthread_mutex_unlock(&g_interrupt_mutex);
 }
 
 void kterm_clear_pending_interrupt(void) {
@@ -389,16 +445,20 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
     haveOldWinch = sigaction(SIGWINCH, NULL, &oldWinch) == 0;
 
     g_program_thread = pthread_self();
-    g_program_active = 1;
     g_crash_signal = 0;
     g_exit_requested = 0;
     g_exit_status = 0;
     if (sigsetjmp(g_jmp, 1) == 0) {
-        if (g_pending_interrupt) {
-            g_pending_interrupt = 0;
+        pthread_mutex_lock(&g_interrupt_mutex);
+        g_program_active = 1;
+        int hadPendingInterrupt = g_pending_interrupt;
+        g_pending_interrupt = 0;
+        pthread_mutex_unlock(&g_interrupt_mutex);
+        if (hadPendingInterrupt) {
             raise(SIGINT);
         }
         int rc = entry(argc, argv);
+        pthread_mutex_lock(&g_interrupt_mutex);
         g_program_active = 0;
         for (int i = 0; i < count; i++) {
             sigaction(handled[i], &old[i], NULL);
@@ -407,6 +467,7 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
             sigaction(SIGWINCH, &oldWinch, NULL);
         }
         sigaltstack(&old_stack, NULL);
+        pthread_mutex_unlock(&g_interrupt_mutex);
         if (out_signal) {
             *out_signal = 0;
         }
@@ -417,6 +478,7 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
         return rc;
     } else {
         int sig = (int)g_crash_signal;
+        pthread_mutex_lock(&g_interrupt_mutex);
         g_program_active = 0;
         for (int i = 0; i < count; i++) {
             sigaction(handled[i], &old[i], NULL);
@@ -425,6 +487,7 @@ int kterm_run_guarded(int (*entry)(int, char **), int argc, char **argv, int *ou
             sigaction(SIGWINCH, &oldWinch, NULL);
         }
         sigaltstack(&old_stack, NULL);
+        pthread_mutex_unlock(&g_interrupt_mutex);
         if (g_exit_requested) {
             g_exit_requested = 0;
             if (out_signal) {

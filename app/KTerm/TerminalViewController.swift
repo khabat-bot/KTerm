@@ -2017,6 +2017,11 @@ final class TerminalViewController: UIViewController, UITextViewDelegate, UIScro
 
     private func handleControlCharacter(_ scalar: UnicodeScalar) -> Bool {
         if model.isInteractiveProgramRunning {
+            if scalar == "c" || scalar == "C" {
+                clearCtrlPending()
+                model.interrupt()
+                return true
+            }
             model.sendControlByte(UInt8(scalar.value & 0x1F))
             return true
         }
