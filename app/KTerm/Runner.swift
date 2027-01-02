@@ -156,19 +156,20 @@ private final class Session {
     private var outputEOF = false
     private var lastOutputFlushNanoseconds: UInt64 = 0
     private var outputHandler: ((String, Bool) -> Void)?
-    // Keep the main thread out of runaway output. Output that arrives faster
-    // than the screen can draw is trimmed to the newest part, and flushes are
-    // rate limited while flooding so touches (like Ctrl-C) stay responsive.
+    // Keep the main thread out of runaway output. Rapid flushes are coalesced
+    // to about 30 frames per second and big backlogs are trimmed to the newest
+    // part, so touches (like Ctrl-C) stay responsive at any output rate.
     private let maxPendingOutputBytes = 256 * 1024
+    private let floodFlushThreshold = 12 * 1024
     private let floodPendingOutputBytes = 8 * 1024
     private let floodOutputCharacters = 1024
     private let floodFinalOutputCharacters = 4096
-    private let floodFlushDelay: TimeInterval = 0.05
-    private let floodFlushDelayNanoseconds: UInt64 = 50_000_000
-    private let outputRateWindowNanoseconds: UInt64 = 50_000_000
-    private let floodEnterBytes = 128 * 1024
-    private let floodExitBytes = 8 * 1024
-    private let floodReadDelay: TimeInterval = 0.005
+    private let outputFlushInterval: TimeInterval = 0.033
+    private let outputFlushIntervalNanoseconds: UInt64 = 33_000_000
+    private let outputRateWindowNanoseconds: UInt64 = 100_000_000
+    private let floodEnterBytes = 64 * 1024
+    private let floodExitBytes = 16 * 1024
+    private let floodReadDelay: TimeInterval = 0.003
 
     init(stdinWrite: Int32, stdoutRead: Int32) {
         self.stdinFd = stdinWrite
@@ -297,13 +298,11 @@ private final class Session {
         if !outputFlushScheduled && !outputFlushing {
             outputFlushScheduled = true
             shouldSchedule = true
-            if outputFloodMode || outputTrimmed {
-                let now = DispatchTime.now().uptimeNanoseconds
-                if lastOutputFlushNanoseconds > 0 && now > lastOutputFlushNanoseconds {
-                    let elapsed = now - lastOutputFlushNanoseconds
-                    if elapsed < floodFlushDelayNanoseconds {
-                        flushDelay = Double(floodFlushDelayNanoseconds - elapsed) / 1_000_000_000.0
-                    }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if lastOutputFlushNanoseconds > 0 && now > lastOutputFlushNanoseconds {
+                let elapsed = now - lastOutputFlushNanoseconds
+                if elapsed < outputFlushIntervalNanoseconds {
+                    flushDelay = Double(outputFlushIntervalNanoseconds - elapsed) / 1_000_000_000.0
                 }
             }
         }
@@ -341,7 +340,10 @@ private final class Session {
         outputFlushing = true
         outputFlushScheduled = false
         let eof = outputEOF
-        let flood = outputFloodMode || outputTrimmed
+        let flood = outputFloodMode || outputTrimmed || pendingOutputBytes > floodFlushThreshold
+        if flood {
+            outputFloodMode = true
+        }
         outputTrimmed = false
         var text = pendingOutputChunks.joined()
         pendingOutputChunks.removeAll(keepingCapacity: true)
@@ -364,11 +366,10 @@ private final class Session {
             lastOutputFlushNanoseconds = DispatchTime.now().uptimeNanoseconds
         }
         let hasMore = !pendingOutputChunks.isEmpty
-        let floodNow = outputFloodMode || outputTrimmed
         let eofNow = outputEOF
         if hasMore && !outputFlushScheduled {
             outputFlushScheduled = true
-            let delay = (flood || floodNow) && !immediate && !eofNow ? floodFlushDelay : 0
+            let delay = !immediate && !eofNow ? outputFlushInterval : 0
             outputLock.unlock()
             if delay > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in

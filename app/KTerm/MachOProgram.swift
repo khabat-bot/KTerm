@@ -68,12 +68,14 @@ enum MachOProgram {
     private static let lcVersionMinMacOSX: UInt32 = 0x24
     private static let lcVersionMinIPhoneOS: UInt32 = 0x25
     private static let lcBuildVersion: UInt32 = 0x32
+    private static let lcUUID: UInt32 = 0x1b
     private static let platformMacOS: UInt32 = 1
     private static let platformIOS: UInt32 = 2
     private static let iosMinimumVersion: UInt32 = 16 << 16
     private static let segmentCommandSize = 72
     private static let sectionSize = 80
     private static let dylibCommandSize = 24
+    private static let uuidCommandSize = 24
     private static let minimalHeaderSize = 32
 
     private struct Parsed {
@@ -86,6 +88,7 @@ enum MachOProgram {
         let pageZeroOffset: Int?
         let textVMAddr: UInt64?
         let hasIDDylib: Bool
+        let hasUUID: Bool
         let dylinkerOffset: Int?
         let dylinkerCommandSize: Int?
         let firstDataOffset: Int
@@ -304,6 +307,11 @@ enum MachOProgram {
             }
         }
 
+        if !parsed.hasUUID {
+            rebuilt.append(contentsOf: makeUUIDCommand())
+            commandCount += 1
+        }
+
         let newSize = rebuilt.count
         let maxEnd = min(parsed.firstDataOffset, bytes.count)
         let newEnd = minimalHeaderSize + newSize
@@ -349,6 +357,19 @@ enum MachOProgram {
         let pathBytes = Array(path.utf8.prefix(commandSize - pathOffset - 1))
         for (index, byte) in pathBytes.enumerated() {
             command[pathOffset + index] = byte
+        }
+        return command
+    }
+
+    private static func makeUUIDCommand() -> [UInt8] {
+        var command = [UInt8](repeating: 0, count: uuidCommandSize)
+        writeU32(&command, 0, lcUUID)
+        writeU32(&command, 4, UInt32(uuidCommandSize))
+        let uuid = UUID().uuid
+        withUnsafeBytes(of: uuid) { raw in
+            for (index, byte) in raw.enumerated() where index < 16 {
+                command[8 + index] = byte
+            }
         }
         return command
     }
@@ -403,6 +424,7 @@ enum MachOProgram {
         var pageZeroOffset: Int?
         var textVMAddr: UInt64?
         var hasIDDylib = false
+        var hasUUID = false
         var dylinkerOffset: Int?
         var dylinkerCommandSize: Int?
         var firstDataOffset = bytes.count
@@ -459,6 +481,8 @@ enum MachOProgram {
                 entryOffset = readU64(bytes, offset + 8)
             case lcIDDylib:
                 hasIDDylib = true
+            case lcUUID:
+                hasUUID = true
             case lcLoadDylinker:
                 dylinkerOffset = offset
                 dylinkerCommandSize = cmdSize
@@ -478,6 +502,7 @@ enum MachOProgram {
             pageZeroOffset: pageZeroOffset,
             textVMAddr: textVMAddr,
             hasIDDylib: hasIDDylib,
+            hasUUID: hasUUID,
             dylinkerOffset: dylinkerOffset,
             dylinkerCommandSize: dylinkerCommandSize,
             firstDataOffset: firstDataOffset,
