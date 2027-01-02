@@ -1890,7 +1890,8 @@ final class ConsoleModel {
                 argv: argv,
                 documentsPath: docs.path,
                 workingDirectory: workingDirectory,
-                useBidirectionalPty: installedTool
+                useBidirectionalPty: installedTool,
+                isInstalledTool: installedTool
             )
         }
     }
@@ -2055,13 +2056,21 @@ final class ConsoleModel {
         return nil
     }
 
+    private func resolvedInstalledProgramURL(_ url: URL) -> URL {
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            return url.resolvingSymlinksInPath().standardizedFileURL
+        }
+        return url.standardizedFileURL
+    }
+
     private func runProgramOnBackground(
         originalPath: String,
         fileName: String,
         argv: [String],
         documentsPath: String,
         workingDirectory: String,
-        useBidirectionalPty: Bool
+        useBidirectionalPty: Bool,
+        isInstalledTool: Bool
     ) {
         let fm = FileManager.default
         let docs = URL(fileURLWithPath: documentsPath)
@@ -2077,7 +2086,8 @@ final class ConsoleModel {
         }
         defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)
-        var loadPath = originalPath
+        let programURL = isInstalledTool ? resolvedInstalledProgramURL(originalURL) : originalURL
+        var loadPath = programURL.path
         var patchedURL: URL?
         var entryOffset: UInt64?
         var loadedAsExecutable = false
@@ -2091,7 +2101,7 @@ final class ConsoleModel {
 
         let info: MachOProgramInfo
         do {
-            info = try MachOProgram.inspect(url: originalURL)
+            info = try MachOProgram.inspect(url: programURL)
         } catch {
             DispatchQueue.main.async {
                 self.emitErrorLine("Could not load \(fileName): \(error.localizedDescription)")
@@ -2100,7 +2110,7 @@ final class ConsoleModel {
             return
         }
 
-        var inputURL = originalURL
+        var inputURL = programURL
         if info.isExecutable {
             do {
                 let patchDir = fm.temporaryDirectory.appendingPathComponent("KTermPrograms", isDirectory: true)
@@ -2108,7 +2118,7 @@ final class ConsoleModel {
                 let patched = patchDir.appendingPathComponent("\(UUID().uuidString)-\(fileName)")
                 let libraryDirectory = docs.appendingPathComponent("lib", isDirectory: true).path
                 entryOffset = try MachOProgram.patchExecutable(
-                    inputURL: originalURL,
+                    inputURL: programURL,
                     outputURL: patched,
                     installName: fileName,
                     libraryDirectory: fm.fileExists(atPath: libraryDirectory) ? libraryDirectory : nil
@@ -2129,16 +2139,45 @@ final class ConsoleModel {
                 self.finishRun()
             }
             return
+        } else if isInstalledTool, let installedEntry = info.entryOffset {
+            entryOffset = installedEntry
+            loadedAsExecutable = true
         }
 
         let signer = ZSigner.shared
-        if signer.hasIdentity() {
+        let identifier = Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+        if isInstalledTool {
+            if signer.hasIdentity() {
+                if !info.isExecutable, signer.signatureMatchesIdentity(at: programURL) {
+                    loadPath = programURL.path
+                    emitLine("[Already signed. Loading it.]")
+                } else {
+                    emitLine("[Signing \(fileName) with your certificate...]")
+                    do {
+                        let signedURL = try signer.signInPlace(
+                            inputURL: inputURL,
+                            targetURL: programURL,
+                            identifier: identifier
+                        )
+                        loadPath = signedURL.path
+                        emitLine("[Signed. Loading it.]")
+                    } catch {
+                        signingFailure = error.localizedDescription
+                        emitLine("[Could not sign \(fileName): \(signingFailure ?? "unknown error")]")
+                        emitLine("[Trying the prepared file.]")
+                        loadPath = inputURL.path
+                    }
+                }
+            } else {
+                loadPath = inputURL.path
+            }
+        } else if signer.hasIdentity() {
             emitLine("[Signing \(fileName) with your certificate...]")
             do {
                 let signedURL = try signer.sign(
                     inputURL: inputURL,
                     fileName: fileName,
-                    identifier: Bundle.main.bundleIdentifier ?? "com.khabat.kterm"
+                    identifier: identifier
                 )
                 loadPath = signedURL.path
                 emitLine("[Signed. Loading the signed copy.]")
