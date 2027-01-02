@@ -23,14 +23,23 @@ void kterm_interrupt_program(void);
 /* Forget a pending interrupt request that was not used. */
 void kterm_clear_pending_interrupt(void);
 
-/* Opens a pseudo terminal pair for a program's stdout and stderr, so programs
- * see a terminal with the given rows and columns and emit colors. Returns 0
- * on success and writes the fds. */
+/* Opens a pseudo terminal pair for a program's terminal input and output, so
+ * programs see a terminal with the given rows and columns and emit colors.
+ * Returns 0 on success and writes the fds. */
 int kterm_open_output_pty(int *masterOut, int *slaveOut, int rows, int columns);
 
-/* Sets the terminal window size on a pty file descriptor so programs that
- * query it see the current view size. Returns 0 on success. */
+/* Sets the terminal window size on a pty (or the pipe terminal fallback) so
+ * programs that query it see the current view size, and tells the running
+ * program when the size changes. Returns 0 on success. */
 int kterm_set_pty_size(int fd, int rows, int columns);
+
+/* Makes a loaded program image see the standard fds as a terminal when KTerm
+ * has to fall back to pipes. Call for every newly loaded image before entering
+ * the program. */
+int kterm_program_force_tty(const void *imageHeader);
+
+/* Clears the pipe terminal fallback after the program finishes. */
+void kterm_program_clear_forced_tty(void);
 
 /* Replaces exit()/_exit() calls in a loaded program image with a return to
  * kterm_run_guarded, so a real program does not end KTerm's process. */

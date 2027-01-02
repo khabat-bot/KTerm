@@ -108,6 +108,13 @@ check(run("echo ipa > local.ipa") == "", "create current folder local.ipa")
 check(shell.ipaURL(forCommand: "./local.ipa")?.path == docs.appendingPathComponent("local.ipa").standardizedFileURL.path, "dot slash finds current folder IPA")
 check(shell.ipaURL(forCommand: "./Apps/game.ipa")?.path == appsGame, "dot slash path finds IPA")
 
+// Installed programs in Documents/bin shadow built-ins with the same name.
+let installedPwd = docs.appendingPathComponent("bin/pwd")
+try! Data("#!/bin/sh\n".utf8).write(to: installedPwd)
+try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installedPwd.path)
+check(shell.isBuiltinCommand("pwd"), "pwd is a built-in")
+check(shell.executableURL(forCommand: "pwd")?.path == installedPwd.standardizedFileURL.path, "installed pwd found for priority over built-in")
+
 // App commands must not run in a pipe.
 let appInPipe = Shell.pipelineCommands(try! Shell.tokenize("ls | cc foo.c"))
 check(appInPipe == ["ls", "cc"], "pipeline command extraction")

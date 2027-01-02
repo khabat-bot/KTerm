@@ -40,9 +40,27 @@ private func kterm_open_output_pty(
 @_silgen_name("kterm_set_pty_size")
 private func kterm_set_pty_size(_ fd: Int32, _ rows: Int32, _ columns: Int32) -> Int32
 
+@_silgen_name("kterm_program_force_tty")
+private func kterm_program_force_tty(_ imageHeader: UnsafeRawPointer?) -> Int32
+
+@_silgen_name("kterm_program_clear_forced_tty")
+private func kterm_program_clear_forced_tty()
+
 @_silgen_name("kterm_rebind_program_exit")
 @discardableResult
 private func kterm_rebind_program_exit(_ imageHeader: UnsafeRawPointer?) -> Int32
+
+enum KTermBuildInfo {
+    static var version: String {
+        if let value = Bundle.main.object(forInfoDictionaryKey: "KTermBuildVersion") as? String,
+           !value.isEmpty {
+            return value
+        }
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "\(short) (build \(build))"
+    }
+}
 
 private let entrySymbolName = "kterm_main"
 private let programEntrySymbolName = "main"
@@ -128,6 +146,31 @@ private final class Session {
     private var stdoutFd: Int32
     let drained = DispatchSemaphore(value: 0)
 
+    private let outputLock = NSLock()
+    private var pendingOutputChunks: [String] = []
+    private var pendingOutputBytes = 0
+    private var outputFlushScheduled = false
+    private var outputFlushing = false
+    private var outputFloodMode = false
+    private var outputTrimmed = false
+    private var outputEOF = false
+    private var lastOutputFlushNanoseconds: UInt64 = 0
+    private var outputHandler: ((String, Bool) -> Void)?
+    // Keep the main thread out of runaway output. Rapid flushes are coalesced
+    // to about 30 frames per second and big backlogs are trimmed to the newest
+    // part, so touches (like Ctrl-C) stay responsive at any output rate.
+    private let maxPendingOutputBytes = 256 * 1024
+    private let floodFlushThreshold = 8 * 1024
+    private let floodPendingOutputBytes = 8 * 1024
+    private let floodOutputCharacters = 512
+    private let floodFinalOutputCharacters = 4096
+    private let outputFlushInterval: TimeInterval = 0.033
+    private let outputFlushIntervalNanoseconds: UInt64 = 33_000_000
+    private let outputRateWindowNanoseconds: UInt64 = 100_000_000
+    private let floodEnterBytes = 64 * 1024
+    private let floodExitBytes = 16 * 1024
+    private let floodReadDelay: TimeInterval = 0.003
+
     init(stdinWrite: Int32, stdoutRead: Int32) {
         self.stdinFd = stdinWrite
         self.stdoutFd = stdoutRead
@@ -159,20 +202,44 @@ private final class Session {
         }
     }
 
-    func startReader(onText: @escaping (String) -> Void) {
+    func startReader(onText: @escaping (String, Bool) -> Void) {
+        outputLock.lock()
+        outputHandler = onText
+        outputLock.unlock()
         Thread.detachNewThread { [self] in
             var buffer = [UInt8](repeating: 0, count: 4096)
             var pending: [UInt8] = []
+            var windowStart = DispatchTime.now().uptimeNanoseconds
+            var windowBytes = 0
+            var pacingOutput = false
             while true {
                 let count = read(stdoutFd, &buffer, buffer.count)
                 if count > 0 {
+                    windowBytes += count
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let elapsed = now - windowStart
+                    if elapsed >= outputRateWindowNanoseconds {
+                        if pacingOutput {
+                            if windowBytes < floodExitBytes {
+                                pacingOutput = false
+                            }
+                        } else if windowBytes >= floodEnterBytes {
+                            pacingOutput = true
+                        }
+                        setOutputFloodMode(pacingOutput)
+                        windowStart = now
+                        windowBytes = 0
+                    }
                     pending.append(contentsOf: buffer[0..<count])
                     let split = splitIncompleteUTF8(pending)
                     pending = split.rest
                     if !split.text.isEmpty {
-                        DispatchQueue.main.async {
-                            onText(split.text)
-                        }
+                        enqueueOutput(split.text)
+                    }
+                    if pacingOutput {
+                        // Let the pipe fill so a runaway program blocks in
+                        // write() instead of spinning and competing with the UI.
+                        Thread.sleep(forTimeInterval: floodReadDelay)
                     }
                 } else if count < 0 && errno == EINTR {
                     continue
@@ -183,11 +250,10 @@ private final class Session {
             if !pending.isEmpty {
                 let text = String(decoding: pending, as: UTF8.self)
                 if !text.isEmpty {
-                    DispatchQueue.main.async {
-                        onText(text)
-                    }
+                    enqueueOutput(text)
                 }
             }
+            flushPendingOutputBeforeDrain()
             lock.lock()
             if stdoutFd >= 0 {
                 close(stdoutFd)
@@ -195,6 +261,127 @@ private final class Session {
             }
             lock.unlock()
             drained.signal()
+        }
+    }
+
+    private func setOutputFloodMode(_ active: Bool) {
+        outputLock.lock()
+        outputFloodMode = active
+        if active {
+            trimPendingOutputLocked(limit: floodPendingOutputBytes)
+        }
+        outputLock.unlock()
+    }
+
+    private func trimPendingOutputLocked(limit: Int) {
+        while pendingOutputBytes > limit && pendingOutputChunks.count > 1 {
+            let removed = pendingOutputChunks.removeFirst()
+            pendingOutputBytes -= removed.utf8.count
+            outputTrimmed = true
+        }
+    }
+
+    private func enqueueOutput(_ text: String) {
+        guard !text.isEmpty else { return }
+        let bytes = text.utf8.count
+        var shouldSchedule = false
+        var flushDelay: TimeInterval = 0
+        outputLock.lock()
+        pendingOutputChunks.append(text)
+        pendingOutputBytes += bytes
+        if pendingOutputBytes > maxPendingOutputBytes {
+            outputTrimmed = true
+            outputFloodMode = true
+        }
+        let limit = outputFloodMode ? floodPendingOutputBytes : maxPendingOutputBytes
+        trimPendingOutputLocked(limit: limit)
+        if !outputFlushScheduled && !outputFlushing {
+            outputFlushScheduled = true
+            shouldSchedule = true
+            let now = DispatchTime.now().uptimeNanoseconds
+            if lastOutputFlushNanoseconds > 0 && now > lastOutputFlushNanoseconds {
+                let elapsed = now - lastOutputFlushNanoseconds
+                if elapsed < outputFlushIntervalNanoseconds {
+                    flushDelay = Double(outputFlushIntervalNanoseconds - elapsed) / 1_000_000_000.0
+                }
+            }
+        }
+        outputLock.unlock()
+        if shouldSchedule {
+            if flushDelay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + flushDelay) { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            }
+        }
+    }
+
+    private func flushPendingOutputBeforeDrain() {
+        outputLock.lock()
+        outputEOF = true
+        let hasPending = !pendingOutputChunks.isEmpty
+        outputLock.unlock()
+        guard hasPending else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushOutput(immediate: true)
+        }
+    }
+
+    private func flushOutput(immediate: Bool) {
+        outputLock.lock()
+        if outputFlushing {
+            outputLock.unlock()
+            return
+        }
+        outputFlushing = true
+        outputFlushScheduled = false
+        let eof = outputEOF
+        let flood = outputFloodMode || outputTrimmed || pendingOutputBytes > floodFlushThreshold
+        if flood {
+            outputFloodMode = true
+        }
+        outputTrimmed = false
+        var text = pendingOutputChunks.joined()
+        pendingOutputChunks.removeAll(keepingCapacity: true)
+        pendingOutputBytes = 0
+        if flood && !text.isEmpty {
+            let keep = (immediate || eof) ? floodFinalOutputCharacters : floodOutputCharacters
+            text = String(text.suffix(keep))
+        }
+        let handler = outputHandler
+        let didFlush = !text.isEmpty
+        outputLock.unlock()
+
+        if didFlush {
+            handler?(text, flood)
+        }
+
+        outputLock.lock()
+        outputFlushing = false
+        if didFlush {
+            lastOutputFlushNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
+        let hasMore = !pendingOutputChunks.isEmpty
+        let eofNow = outputEOF
+        if hasMore && !outputFlushScheduled {
+            outputFlushScheduled = true
+            let delay = !immediate && !eofNow ? outputFlushInterval : 0
+            outputLock.unlock()
+            if delay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushOutput(immediate: false)
+                }
+            }
+        } else {
+            outputLock.unlock()
         }
     }
 }
@@ -416,6 +603,16 @@ private final class EnvironmentGuard {
     }
 
     func restore() {
+        if Thread.isMainThread {
+            restoreNow()
+        } else {
+            DispatchQueue.main.sync { [self] in
+                restoreNow()
+            }
+        }
+    }
+
+    private func restoreNow() {
         for (key, value) in saved {
             value.withCString { _ = setenv(key, $0, 1) }
         }
@@ -429,7 +626,7 @@ private final class EnvironmentGuard {
 }
 
 final class ConsoleModel {
-    var onAppend: ((String, TerminalOutputStyle) -> Void)?
+    var onAppend: ((String, TerminalOutputStyle, Bool) -> Void)?
     var onClear: (() -> Void)?
     var onRunningChange: ((Bool) -> Void)?
     var onPromptChange: (() -> Void)?
@@ -509,7 +706,7 @@ final class ConsoleModel {
 
     func start() {
         let flags = readRuntimeFlags()
-        var text = "KTerm 0.2.0\n"
+        var text = "KTerm \(KTermBuildInfo.version)\n"
         text += describeFlags(flags) + "\n\n"
         text += "Type help for commands. The current folder is Documents.\n"
         text += "Put arm64 programs in Documents/bin, or compile C with cc (Files app > On My iPhone > KTerm).\n\n"
@@ -520,7 +717,7 @@ final class ConsoleModel {
     // Runs output through a screen buffer once a program emits escape
     // sequences. When it enters the alternate screen (vim, nano), the view
     // switches to the screen buffer and starts forwarding raw keys.
-    private func handleProgramOutput(_ text: String) {
+    private func handleProgramOutput(_ text: String, flood: Bool = false) {
         if let emulator = interactiveEmulator {
             emulator.feed(text)
             if let response = emulator.takeResponses() {
@@ -536,7 +733,7 @@ final class ConsoleModel {
                 scheduleInteractiveRender()
                 return
             }
-            appendOutput(text)
+            appendOutput(text, flood: flood)
             return
         }
         if text.contains("\u{1b}") {
@@ -553,10 +750,10 @@ final class ConsoleModel {
                 scheduleInteractiveRender()
                 return
             }
-            appendOutput(text)
+            appendOutput(text, flood: flood)
             return
         }
-        appendOutput(text)
+        appendOutput(text, flood: flood)
     }
 
     private func scheduleInteractiveRender() {
@@ -1620,6 +1817,7 @@ final class ConsoleModel {
 
     private func startProgram(url: URL, argv: [String]) {
         let fileName = url.lastPathComponent
+        kterm_program_clear_forced_tty()
         runStarting = true
         isRunning = true
         session = nil
@@ -1645,7 +1843,11 @@ final class ConsoleModel {
         }
     }
 
-    private func configureProgramEnvironment(_ env: EnvironmentGuard, documents: URL, workingDirectory: String) {
+    private func configureProgramEnvironment(
+        _ env: EnvironmentGuard,
+        documents: URL,
+        workingDirectory: String
+    ) {
         let fm = FileManager.default
         let binPath = documents.appendingPathComponent("bin", isDirectory: true).path
         env.set("PATH", binPath + ":/usr/bin:/bin:/usr/sbin:/sbin")
@@ -1654,6 +1856,10 @@ final class ConsoleModel {
         env.set("TERM", "xterm-256color")
         env.set("LANG", "en_US.UTF-8")
         env.remove("NO_COLOR")
+        // GNU tools default to physical paths and walk parent directories,
+        // which iOS does not permit above the app container. POSIX mode uses
+        // the logical PWD above for every program instead of special-casing names.
+        env.set("POSIXLY_CORRECT", "1")
 
         let terminfo = documents.appendingPathComponent("usr/share/terminfo", isDirectory: true).path
         if fm.fileExists(atPath: terminfo) {
@@ -1688,6 +1894,68 @@ final class ConsoleModel {
         if fm.fileExists(atPath: certsDir) {
             env.set("SSL_CERT_DIR", certsDir)
         }
+
+        let searchPaths = installedSearchPaths(in: documents)
+        if !searchPaths.include.isEmpty {
+            let paths = searchPaths.include.joined(separator: ":")
+            env.set("CPATH", paths)
+            env.set("C_INCLUDE_PATH", paths)
+            env.set("CPLUS_INCLUDE_PATH", paths)
+        }
+        if !searchPaths.library.isEmpty {
+            env.set("LIBRARY_PATH", searchPaths.library.joined(separator: ":"))
+        }
+    }
+
+    // Finds headers and libraries installed by km under Documents so any
+    // installed compiler or build tool can find them without name checks.
+    private func installedSearchPaths(in documents: URL) -> (include: [String], library: [String]) {
+        let fm = FileManager.default
+        var include: [String] = []
+        var library: [String] = []
+
+        func addDirectory(_ url: URL, to paths: inout [String]) {
+            var isDirectory: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else { return }
+            let path = url.standardizedFileURL.path
+            if !paths.contains(path) {
+                paths.append(path)
+            }
+        }
+
+        func childDirectories(of url: URL) -> [URL] {
+            guard let items = try? fm.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) else { return [] }
+            return items
+                .filter { item in
+                    var isDirectory: ObjCBool = false
+                    return fm.fileExists(atPath: item.path, isDirectory: &isDirectory) && isDirectory.boolValue
+                }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+
+        let usr = documents.appendingPathComponent("usr", isDirectory: true)
+        let usrLib = usr.appendingPathComponent("lib", isDirectory: true)
+        for directory in childDirectories(of: usrLib) {
+            addDirectory(directory.appendingPathComponent("include", isDirectory: true), to: &include)
+            addDirectory(directory, to: &library)
+        }
+        addDirectory(usr.appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(usr.appendingPathComponent("local", isDirectory: true).appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(documents.appendingPathComponent("include", isDirectory: true), to: &include)
+        addDirectory(usrLib, to: &library)
+        addDirectory(documents.appendingPathComponent("lib", isDirectory: true), to: &library)
+        addDirectory(usr.appendingPathComponent("local", isDirectory: true).appendingPathComponent("lib", isDirectory: true), to: &library)
+
+        let sdks = usr.appendingPathComponent("share/SDKs", isDirectory: true)
+        for sdk in childDirectories(of: sdks) {
+            addDirectory(sdk.appendingPathComponent("usr/include", isDirectory: true), to: &include)
+            addDirectory(sdk.appendingPathComponent("usr/lib", isDirectory: true), to: &library)
+        }
+        return (include, library)
     }
 
     private func loadedImageBase(
@@ -1746,7 +2014,15 @@ final class ConsoleModel {
         let fm = FileManager.default
         let docs = URL(fileURLWithPath: documentsPath)
         let envGuard = EnvironmentGuard()
-        configureProgramEnvironment(envGuard, documents: docs, workingDirectory: workingDirectory)
+        // setenv/unsetenv are not safe to run concurrently with getenv on the
+        // main thread, where UIKit and Foundation read the environment.
+        DispatchQueue.main.sync {
+            configureProgramEnvironment(
+                envGuard,
+                documents: docs,
+                workingDirectory: workingDirectory
+            )
+        }
         defer { envGuard.restore() }
         let originalURL = URL(fileURLWithPath: originalPath)
         var loadPath = originalPath
@@ -1835,10 +2111,13 @@ final class ConsoleModel {
         }
 
         let loadedCount = _dyld_image_count()
+        var newImageHeaders: [UnsafeRawPointer] = []
         if imageCountBefore < loadedCount {
             for index in imageCountBefore..<loadedCount {
                 if let header = _dyld_get_image_header(index) {
-                    kterm_rebind_program_exit(UnsafeRawPointer(header))
+                    let pointer = UnsafeRawPointer(header)
+                    newImageHeaders.append(pointer)
+                    kterm_rebind_program_exit(pointer)
                 }
             }
         }
@@ -1875,6 +2154,7 @@ final class ConsoleModel {
         var stdinRead: Int32 = -1
         var stdinWrite: Int32 = -1
         var usingBidirectionalPty = false
+        var usingPty = false
         var inputMaster: Int32 = -1
 
         if useBidirectionalPty,
@@ -1882,6 +2162,7 @@ final class ConsoleModel {
             inputMaster = dup(outputRead)
             if inputMaster >= 0 {
                 usingBidirectionalPty = true
+                usingPty = true
             } else {
                 close(outputRead)
                 close(outputWrite)
@@ -1902,21 +2183,22 @@ final class ConsoleModel {
             }
             stdinRead = stdinPipe.read
             stdinWrite = stdinPipe.write
-            if kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) != 0 {
-                if let fallback = makePipe() {
-                    outputRead = fallback.read
-                    outputWrite = fallback.write
-                } else {
-                    let err = errno
-                    close(stdinPipe.read)
-                    close(stdinPipe.write)
-                    dlclose(handle)
-                    DispatchQueue.main.async {
-                        self.appendLine("Could not create an output terminal for the program (errno \(err)).")
-                        self.finishRun()
-                    }
-                    return
+            if !useBidirectionalPty,
+               kterm_open_output_pty(&outputRead, &outputWrite, Int32(terminalSize.rows), Int32(terminalSize.columns)) == 0 {
+                usingPty = true
+            } else if let fallback = makePipe() {
+                outputRead = fallback.read
+                outputWrite = fallback.write
+            } else {
+                let err = errno
+                close(stdinPipe.read)
+                close(stdinPipe.write)
+                dlclose(handle)
+                DispatchQueue.main.async {
+                    self.appendLine("Could not create an output terminal for the program (errno \(err)).")
+                    self.finishRun()
                 }
+                return
             }
         }
 
@@ -1927,14 +2209,23 @@ final class ConsoleModel {
         let savedOut = dup(1)
         let savedErr = dup(2)
 
-        func restoreFileDescriptors() {
-            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
-            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
-            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        func restoreFileDescriptors(closeSaved: Bool) {
+            if savedIn >= 0 {
+                dup2(savedIn, 0)
+                if closeSaved { close(savedIn) }
+            }
+            if savedOut >= 0 {
+                dup2(savedOut, 1)
+                if closeSaved { close(savedOut) }
+            }
+            if savedErr >= 0 {
+                dup2(savedErr, 2)
+                if closeSaved { close(savedErr) }
+            }
         }
 
         guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
-            restoreFileDescriptors()
+            restoreFileDescriptors(closeSaved: true)
             if stdinRead >= 0 { close(stdinRead) }
             if stdinWrite >= 0 { close(stdinWrite) }
             if inputMaster >= 0 { close(inputMaster) }
@@ -1969,6 +2260,12 @@ final class ConsoleModel {
             stdoutRead: outputRead
         )
 
+        if !usingPty {
+            for header in newImageHeaders {
+                _ = kterm_program_force_tty(header)
+            }
+        }
+
         DispatchQueue.main.sync {
             self.session = current
             let latestSize = self.currentTerminalSize()
@@ -1980,8 +2277,8 @@ final class ConsoleModel {
             }
         }
 
-        current.startReader { [weak self] text in
-            self?.handleProgramOutput(text)
+        current.startReader { [weak self] text, flood in
+            self?.handleProgramOutput(text, flood: flood)
         }
 
         let args = argv.isEmpty ? [fileName] : argv
@@ -1992,6 +2289,7 @@ final class ConsoleModel {
         let changedDirectory = fm.changeCurrentDirectoryPath(workingDirectory)
         var crashSignal: Int32 = 0
         let returnCode = kterm_run_guarded(entry, Int32(args.count), &cArgs, &crashSignal)
+        kterm_program_clear_forced_tty()
         if changedDirectory {
             fm.changeCurrentDirectoryPath(previousDirectory)
         }
@@ -2007,16 +2305,20 @@ final class ConsoleModel {
             fflush(stderr)
         }
 
-        restoreFileDescriptors()
+        restoreFileDescriptors(closeSaved: false)
         current.closeStdinIfNeeded()
         _ = current.drained.wait(timeout: .now() + 2.0)
-        dlclose(handle)
+        if crashSignal == 0 {
+            dlclose(handle)
+        }
+        restoreFileDescriptors(closeSaved: true)
 
+        let exitStatus: Int32 = crashSignal == SIGINT ? 128 + SIGINT : returnCode
         DispatchQueue.main.async {
             self.endInteractiveMode()
             self.appendLine("")
             if crashSignal == SIGINT {
-                self.appendLine("[Program stopped by Ctrl-C]")
+                self.appendLine("[Program stopped by Ctrl-C (exit status \(exitStatus))]")
             } else if crashSignal != 0 {
                 self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
             } else {
@@ -2122,14 +2424,23 @@ final class ConsoleModel {
         let savedOut = dup(1)
         let savedErr = dup(2)
 
-        func restoreFileDescriptors() {
-            if savedIn >= 0 { dup2(savedIn, 0); close(savedIn) }
-            if savedOut >= 0 { dup2(savedOut, 1); close(savedOut) }
-            if savedErr >= 0 { dup2(savedErr, 2); close(savedErr) }
+        func restoreFileDescriptors(closeSaved: Bool) {
+            if savedIn >= 0 {
+                dup2(savedIn, 0)
+                if closeSaved { close(savedIn) }
+            }
+            if savedOut >= 0 {
+                dup2(savedOut, 1)
+                if closeSaved { close(savedOut) }
+            }
+            if savedErr >= 0 {
+                dup2(savedErr, 2)
+                if closeSaved { close(savedErr) }
+            }
         }
 
         guard savedIn >= 0, savedOut >= 0, savedErr >= 0 else {
-            restoreFileDescriptors()
+            restoreFileDescriptors(closeSaved: true)
             close(stdinPipe.read)
             close(stdinPipe.write)
             close(outPipe.read)
@@ -2158,8 +2469,8 @@ final class ConsoleModel {
             self.appendLine("Calling entry symbol: \(entrySymbolName)")
         }
 
-        current.startReader { [weak self] text in
-            self?.appendOutput(text)
+        current.startReader { [weak self] text, flood in
+            self?.appendOutput(text, flood: flood)
         }
 
         let args = ["kterm", fileName]
@@ -2180,15 +2491,19 @@ final class ConsoleModel {
             fflush(stderr)
         }
 
-        restoreFileDescriptors()
+        restoreFileDescriptors(closeSaved: false)
         current.closeStdinIfNeeded()
         _ = current.drained.wait(timeout: .now() + 2.0)
-        dlclose(handle)
+        if crashSignal == 0 {
+            dlclose(handle)
+        }
+        restoreFileDescriptors(closeSaved: true)
 
+        let exitStatus: Int32 = crashSignal == SIGINT ? 128 + SIGINT : returnCode
         DispatchQueue.main.async {
             self.appendLine("")
             if crashSignal == SIGINT {
-                self.appendLine("[Program stopped by Ctrl-C]")
+                self.appendLine("[Program stopped by Ctrl-C (exit status \(exitStatus))]")
             } else if crashSignal != 0 {
                 self.appendLine("[Program crashed: \(signalName(crashSignal)). KTerm caught it and is still running.]")
             } else {
@@ -2258,7 +2573,7 @@ final class ConsoleModel {
             }
         } else {
             lines.append("Check that the file is an arm64 iOS program or dylib built for this phone.")
-            lines.append("A file built for a Mac, the simulator, or another CPU cannot load.")
+            lines.append("A file built for another CPU or the simulator cannot load.")
             lines.append("If the file name is wrong, type ls to see the files in Documents.")
         }
 
@@ -2269,12 +2584,12 @@ final class ConsoleModel {
 
     // MARK: - Output
 
-    private func emit(_ text: String, style: TerminalOutputStyle = .normal) {
+    private func emit(_ text: String, style: TerminalOutputStyle = .normal, flood: Bool = false) {
         if Thread.isMainThread {
-            onAppend?(text, style)
+            onAppend?(text, style, flood)
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.onAppend?(text, style)
+                self?.onAppend?(text, style, flood)
             }
         }
     }
@@ -2288,8 +2603,8 @@ final class ConsoleModel {
     }
 
     // Background threads can call this; it hops to the main thread.
-    private func appendOutput(_ text: String) {
-        emit(text)
+    private func appendOutput(_ text: String, flood: Bool = false) {
+        emit(text, flood: flood)
     }
 
     private func appendLine(_ text: String) {
